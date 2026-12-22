@@ -271,6 +271,7 @@ final class GPUILayerState {
     private var clock: Clock?
     private(set) var animatesTransform = false
     private(set) var isRedrawn = true
+    private(set) var paintReplaced = false
     private var isUnusual = false
     private(set) var rest = GPUILayerGeometry()
     private var knownReach: LoomMotionReach?
@@ -293,25 +294,22 @@ final class GPUILayerState {
         return knownFilter
     }
 
-    var hasOnlyUnseenMotion: Bool { LoomGPUIMirrorWalk.unseenMotion(Self.motionPaths(layer)) }
+    var reusesUnseenRedraw: Bool { hasOnlyUnseenMotion && !paintReplaced }
 
-    private static func motionPaths(_ layer: CALayer) -> [String] {
-        guard let keys = layer.animationKeys() else { return [] }
-        var paths: [String] = []
+    var hasOnlyUnseenMotion: Bool {
+        guard let keys = layer.animationKeys(), !keys.isEmpty else { return false }
         for key in keys {
-            guard let animation = layer.animation(forKey: key) else { return [] }
+            guard let animation = layer.animation(forKey: key) else { return false }
             if let group = animation as? CAAnimationGroup {
-                guard let children = group.animations, !children.isEmpty else { return [] }
+                guard let children = group.animations, !children.isEmpty else { return false }
                 for child in children {
-                    guard let path = (child as? CAPropertyAnimation)?.keyPath else { return [] }
-                    paths.append(path)
+                    guard let path = (child as? CAPropertyAnimation)?.keyPath, LoomGPUIMirrorWalk.unseenMotionPath(path) else { return false }
                 }
             } else {
-                guard let path = (animation as? CAPropertyAnimation)?.keyPath else { return [] }
-                paths.append(path)
+                guard let path = (animation as? CAPropertyAnimation)?.keyPath, LoomGPUIMirrorWalk.unseenMotionPath(path) else { return false }
             }
         }
-        return paths
+        return true
     }
 
     var blend: GPUIBlend? {
@@ -341,6 +339,7 @@ final class GPUILayerState {
     }
 
     func read(in mirror: GPUIMirror, delay: Double = 0) {
+        paintReplaced = false
         if isStale || delay != 0 { isRedrawn = true }
         if delay == 0, isStale ? refresh(in: mirror) : advance(in: mirror) { return }
         isRedrawn = true
@@ -382,8 +381,10 @@ final class GPUILayerState {
         if geometry.zPosition != depth { parent?.checksOrder = true }
         masksToBounds = shown.masksToBounds
         let old = contents
+        let oldDrawing = drawing?.value
         contents = kind == .native ? nil : GPUILayerContents(shown, model: layer)
         drawing = GPUILayerDrawing(layer, shown: shown)
+        paintReplaced = old?.value !== contents?.value || oldDrawing !== drawing?.value
         if !redraws, let old, let contents, old.value === contents.value {
             contents.isPrepared = old.isPrepared
             contents.isRastered = old.isRastered
@@ -427,8 +428,11 @@ final class GPUILayerState {
             spill = nil
         }
         if stale.contains(.contents), kind != .native {
+            let previousContents = contents?.value
+            let previousDrawing = drawing?.value
             contents = GPUILayerContents(layer, model: layer)
             drawing = GPUILayerDrawing(layer, shown: layer)
+            paintReplaced = previousContents !== contents?.value || previousDrawing !== drawing?.value
             spill = nil
         }
         if tracks != nil, !animate(in: mirror) { return false }

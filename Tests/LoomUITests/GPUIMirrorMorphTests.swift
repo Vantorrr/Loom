@@ -128,6 +128,44 @@ final class GPUIMirrorMorphTests: XCTestCase {
         XCTAssertLessThan(mirror.statistics.visited, 12)
         XCTAssertLessThanOrEqual(mirror.statistics.visited, visited)
         XCTAssertTrue(mirror.statistics.reused > 0)
+        let next = CALayer()
+        next.delegate = LoomActionlessDelegate.shared
+        next.frame = CGRect(x: 0, y: 80, width: 20, height: 20)
+        next.backgroundColor = CGColor(srgbRed: 1, green: 0, blue: 0, alpha: 1)
+        grid.addSublayer(next)
+        record()
+        XCTAssertEqual(sink.quads.count, first.count + 1)
+    }
+
+    func testSiblingPaintedAboveAnOpaqueCoverIsNotSkipped() {
+        let grid = CALayer()
+        grid.delegate = LoomActionlessDelegate.shared
+        grid.frame = root.bounds
+        root.addSublayer(grid)
+        for index in 0 ..< 3 {
+            let tile = CALayer()
+            tile.delegate = LoomActionlessDelegate.shared
+            tile.frame = CGRect(x: CGFloat(index) * 20, y: 0, width: 18, height: 18)
+            tile.backgroundColor = CGColor(srgbRed: 0, green: 1, blue: 0, alpha: 1)
+            tile.masksToBounds = true
+            grid.addSublayer(tile)
+        }
+        let cover = CALayer()
+        cover.delegate = LoomActionlessDelegate.shared
+        cover.frame = grid.bounds
+        cover.backgroundColor = CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)
+        grid.addSublayer(cover)
+        let photo = CALayer()
+        photo.delegate = LoomActionlessDelegate.shared
+        photo.frame = CGRect(x: 40, y: 20, width: 80, height: 60)
+        photo.backgroundColor = CGColor(srgbRed: 1, green: 0, blue: 0, alpha: 1)
+        photo.masksToBounds = true
+        grid.addSublayer(photo)
+        record()
+        XCTAssertEqual(sink.quads.map(\.fill), [0x000000FF, 0xFF0000FF])
+        XCTAssertGreaterThan(mirror.statistics.skipped, 0)
+        record()
+        XCTAssertEqual(sink.quads.map(\.fill), [0x000000FF, 0xFF0000FF])
     }
 
     func testOpaqueCoverSkipsMaskedTilesBehindIt() {

@@ -20,6 +20,12 @@ final class GPUIBitmapUploadTests: XCTestCase {
         XCTAssertFalse(store(bitsPerPixel: 24))
         XCTAssertFalse(store(dataCount: 10))
         XCTAssertFalse(store(width: 9000, height: 1, bytesPerRow: 36000, dataCount: 36000))
+        XCTAssertTrue(LoomGPUIBitmapUpload.mayStoreBGRA(bitsPerComponent: 8, bitsPerPixel: 32, bitmapInfo: LoomGPUIBitmapUpload.opaqueSkipFirst,
+                                                        hasDecode: false, isMask: false, isSRGB: true, width: 8, height: 4, bytesPerRow: 32,
+                                                        maximumSide: 8192, maximumPixels: 33_554_432))
+        XCTAssertFalse(LoomGPUIBitmapUpload.mayStoreBGRA(bitsPerComponent: 8, bitsPerPixel: 32, bitmapInfo: LoomGPUIBitmapUpload.bgra,
+                                                         hasDecode: false, isMask: false, isSRGB: false, width: 8, height: 4, bytesPerRow: 32,
+                                                         maximumSide: 8192, maximumPixels: 33_554_432))
     }
 
     func testSkipChannelMustBeOpaqueBeforeUpload() {

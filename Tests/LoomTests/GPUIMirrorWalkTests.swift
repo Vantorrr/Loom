@@ -37,6 +37,13 @@ final class GPUIMirrorWalkTests: XCTestCase {
                                                  frame: tile, bounds: cover, hasMask: false, backgroundAlpha: 255, opaqueContents: false))
     }
 
+    func testOnlySiblingsBelowTheCoverIndexAreSkipped() {
+        XCTAssertTrue(LoomGPUIMirrorWalk.skipsBelowCover(index: 0, coverIndex: 2))
+        XCTAssertTrue(LoomGPUIMirrorWalk.skipsBelowCover(index: 1, coverIndex: 2))
+        XCTAssertFalse(LoomGPUIMirrorWalk.skipsBelowCover(index: 2, coverIndex: 2))
+        XCTAssertFalse(LoomGPUIMirrorWalk.skipsBelowCover(index: 3, coverIndex: 2))
+    }
+
     func testCoveredGridTilesSkipOnlyWhenMaskedStillAndInsideTheCover() {
         XCTAssertTrue(LoomGPUIMirrorWalk.covered(frame: tile, cover: cover, hidden: false, animated: false, dirty: false,
                                                  shadowOpacity: 0, masksToBounds: true))

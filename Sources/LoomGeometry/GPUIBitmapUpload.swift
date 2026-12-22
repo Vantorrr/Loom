@@ -12,13 +12,21 @@ public enum LoomGPUIBitmapUpload {
     public static let opaqueSkipFirst: UInt32 = alphaNoneSkipFirst | byteOrder32Little
     public static let alphaMask: UInt32 = 0x1F
 
+    public static func mayStoreBGRA(bitsPerComponent: Int, bitsPerPixel: Int, bitmapInfo: UInt32, hasDecode: Bool, isMask: Bool,
+                                    isSRGB: Bool, width: Int, height: Int, bytesPerRow: Int,
+                                    maximumSide: Int, maximumPixels: Int) -> Bool {
+        guard bitsPerComponent == 8, bitsPerPixel == 32, !hasDecode, !isMask, isSRGB else { return false }
+        guard width > 0, height > 0, max(width, height) <= maximumSide, width * height <= maximumPixels else { return false }
+        guard bytesPerRow >= width * 4 else { return false }
+        return bitmapInfo == bgra || bitmapInfo == opaqueSkipFirst
+    }
+
     public static func storesBGRA(bitsPerComponent: Int, bitsPerPixel: Int, bitmapInfo: UInt32, hasDecode: Bool, isMask: Bool,
                                   isSRGB: Bool, width: Int, height: Int, bytesPerRow: Int, dataCount: Int,
                                   maximumSide: Int, maximumPixels: Int) -> Bool {
-        guard bitsPerComponent == 8, bitsPerPixel == 32, !hasDecode, !isMask, isSRGB else { return false }
-        guard width > 0, height > 0, max(width, height) <= maximumSide, width * height <= maximumPixels else { return false }
-        guard bytesPerRow >= width * 4, dataCount == bytesPerRow * height else { return false }
-        return bitmapInfo == bgra || bitmapInfo == opaqueSkipFirst
+        mayStoreBGRA(bitsPerComponent: bitsPerComponent, bitsPerPixel: bitsPerPixel, bitmapInfo: bitmapInfo, hasDecode: hasDecode,
+                     isMask: isMask, isSRGB: isSRGB, width: width, height: height, bytesPerRow: bytesPerRow,
+                     maximumSide: maximumSide, maximumPixels: maximumPixels) && dataCount == bytesPerRow * height
     }
 
     public static func needsOpaqueSkipCheck(bitmapInfo: UInt32) -> Bool {

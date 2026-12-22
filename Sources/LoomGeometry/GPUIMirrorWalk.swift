@@ -3,12 +3,20 @@ import Foundation
 public enum LoomGPUIMirrorWalk {
     public static func skipsHidden(_ isHidden: Bool) -> Bool { isHidden }
 
+    public static func unseenMotionPath(_ path: String) -> Bool {
+        path.hasPrefix("filters.")
+    }
+
     public static func unseenMotion(_ paths: [String]) -> Bool {
-        !paths.isEmpty && paths.allSatisfy { $0.hasPrefix("filters.") }
+        !paths.isEmpty && paths.allSatisfy(unseenMotionPath)
     }
 
     public static func reusesEmission(clean: Bool, redrawn: Bool, unseenMotion: Bool) -> Bool {
         clean && (!redrawn || unseenMotion)
+    }
+
+    public static func skipsBelowCover(index: Int, coverIndex: Int) -> Bool {
+        index < coverIndex
     }
 
     public static func covers(hidden: Bool, opacity: Float, hasFilter: Bool, cornerRadius: CGFloat, transformIdentity: Bool,
