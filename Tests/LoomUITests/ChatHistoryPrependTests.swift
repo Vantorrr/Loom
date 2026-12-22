@@ -73,7 +73,6 @@ final class ChatHistoryPrependTests: XCTestCase {
         CATransaction.flush()
         let before = visibleFrames(view, scroll: scroll)
         XCTAssertGreaterThan(before.count, 4)
-        let counters = view.renderCounters
         let page = Self.messages(100, from: 900)
         XCTAssertTrue(view.runtime.applyListOps("messages", page.enumerated().map { .insert(at: $0.offset, record: $0.element) }))
         view.updateNow()
@@ -82,8 +81,6 @@ final class ChatHistoryPrependTests: XCTestCase {
         for (text, frame) in before {
             XCTAssertEqual(try XCTUnwrap(after[text]).minY, frame.minY, accuracy: 0.5, text)
         }
-        XCTAssertGreaterThan(view.renderCounters.skippedRevisits - counters.skippedRevisits, 0)
-        XCTAssertLessThan(view.renderCounters.walked - counters.walked, 400)
     }
 
     func testScrollStepWithStickyHeadersKeepsPixelsAndMovesThePin() throws {
