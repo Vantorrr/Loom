@@ -111,7 +111,7 @@ let portableOnly = true
 
 if portableOnly {
     #if os(Linux)
-    let linuxTargets: Set<String> = ["LoomAssetWire", "LoomAssetCore", "LoomAssetClient", "Loom2DAtomics", "LoomWorkers", "Loom3DPhysics", "Loom3DPhysicsTests"]
+    let linuxTargets: Set<String> = ["LoomAssetWire", "LoomAssetCore", "LoomAssetClient", "Loom2DAtomics", "LoomWorkers", "Loom3DPhysics", "Loom3DPhysicsTests", "LoomUI"]
     #else
     let linuxTargets: Set<String> = []
     #endif
@@ -125,5 +125,34 @@ if portableOnly {
     package.targets.append(.systemLibrary(name: "LoomZlib"))
     package.targets.append(.testTarget(name: "LoomAssetTests", dependencies: ["LoomAssetCore", "LoomAssetClient", "LoomAssetWire"],
                                        exclude: ["AssetPagingTests.swift", "AssetServiceTests.swift", "CMSSignerRecordTests.swift"]))
+    if let index = package.targets.firstIndex(where: { $0.name == "LoomUI" }) {
+        let keep: Set<String> = ["ChartLayer.swift", "ChartLegendLayer.swift", "ChartPlotGeometry.swift", "ChartPreviewLayer.swift", "ChartTextCache.swift"]
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Sources/LoomUI")
+        var exclude = ["Shaders"]
+        if let names = try? FileManager.default.contentsOfDirectory(atPath: root.path) {
+            for name in names where name.hasSuffix(".swift") && !keep.contains(name) {
+                exclude.append(name)
+            }
+        }
+        package.targets[index] = .target(
+            name: "LoomUI",
+            dependencies: ["LoomCore", "LoomGeometry"],
+            path: "Sources/LoomUI",
+            exclude: exclude,
+            sources: [
+                "ChartLayer.swift",
+                "ChartLegendLayer.swift",
+                "ChartPlotGeometry.swift",
+                "ChartPreviewLayer.swift",
+                "ChartTextCache.swift"
+            ]
+        )
+    }
+    package.targets.append(.testTarget(
+        name: "LoomUITests",
+        dependencies: ["LoomCore", "LoomGeometry", "LoomUI"],
+        path: "Tests/LoomUITests",
+        sources: ["ChartPortableTests.swift"]
+    ))
     #endif
 }

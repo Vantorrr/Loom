@@ -1,11 +1,17 @@
-import AppKit
+import Foundation
 import LoomCore
 
-final class ChartPreviewLayer: LoomLayer {
-    private static let sideInset: CGFloat = 16
-    private static let verticalInset: CGFloat = 1
-    private static let handleHitRadius: CGFloat = 25
-    private static let handlePadding: CGFloat = 5
+enum ChartPreviewCursor: Equatable {
+    case resizeLeftRight
+    case openHand
+    case pointingHand
+}
+
+final class ChartPreviewModel {
+    static let sideInset: CGFloat = 16
+    static let verticalInset: CGFloat = 1
+    static let handleHitRadius: CGFloat = 25
+    static let handlePadding: CGFloat = 5
 
     enum DragMode {
         case lowerHandle(offset: Double)
@@ -13,73 +19,35 @@ final class ChartPreviewLayer: LoomLayer {
         case pan(initialRange: ClosedRange<Double>, anchorFraction: Double)
     }
 
+    struct ChromeLayout: Equatable {
+        var preview: CGRect
+        var leftTint: CGRect
+        var rightTint: CGRect
+        var frame: CGRect
+        var leftHandle: CGRect
+        var rightHandle: CGRect
+        var handleSize: CGSize
+    }
+
     private let dataCache = ChartDataCache()
-    weak var chartRenderer: Renderer?
     private(set) var data: ChartData = .empty
     private(set) var chartType: ChartType = .line
     private(set) var options = ChartOptions()
-    private var theme: LoomTheme = .light
-    private var palette = ChartPalette(theme: .light)
     private(set) var range: ClosedRange<Double> = 0.0...1.0
-    private var visibleMask: [Bool] = []
+    private(set) var visibleMask: [Bool] = []
     private var interactiveVisibleOverride: [String]?
     private var selection = ChartRangeSelection()
     private var configuredRange: Value = .null
     private var pieData: ChartData?
     var isPieZoomed: Bool { pieData != nil }
-    private var isPaged: Bool { isPieZoomed || options.paged }
+    var isPaged: Bool { isPieZoomed || options.paged }
     private var dragMode: DragMode?
+    var bounds: CGSize = .zero
+    var miniRedraws = 0
+    private var lastMiniToken: String?
 
-    private let clipLayer = CALayer()
-    private let miniPlotLayer = CALayer()
-    private let leftTintLayer = CALayer()
-    private let rightTintLayer = CALayer()
-    private let frameLayer = CALayer()
-    private let leftHandleLayer = CALayer()
-    private let rightHandleLayer = CALayer()
-
-    private var lastMiniKey: MiniKey?
-    private var lastHandleKey: HandleKey?
-    private(set) var miniRedraws = 0
-
-    private struct HandleKey: Equatable {
-        let size: CGSize
-        let style: ChartVisualStyle
-        let theme: Int
-        let scale: CGFloat
-        let space: CGColorSpace
-    }
-
-    private struct MiniKey: Equatable {
-        let size: CGSize
-        let scale: CGFloat
-        let space: CGColorSpace
-        let type: ChartType
-        let dualAxis: Bool
-        let visibleMask: [Bool]
-        let themeIdentity: Int
-        let dataCount: Int
-        let seriesCount: Int
-    }
-
-    override func commonInit() {
-        super.commonInit()
-        delegate = LoomActionlessDelegate.shared
-        for l in [clipLayer, miniPlotLayer, leftTintLayer, rightTintLayer, frameLayer, leftHandleLayer, rightHandleLayer] as [CALayer] {
-            l.delegate = LoomActionlessDelegate.shared
-        }
-        clipLayer.masksToBounds = true
-        clipLayer.cornerRadius = 9
-        frameLayer.cornerRadius = 9
-        frameLayer.borderWidth = 1.5
-        addSublayer(clipLayer)
-        clipLayer.addSublayer(miniPlotLayer)
-        clipLayer.addSublayer(leftTintLayer)
-        clipLayer.addSublayer(rightTintLayer)
-        addSublayer(frameLayer)
-        frameLayer.addSublayer(leftHandleLayer)
-        frameLayer.addSublayer(rightHandleLayer)
-    }
+    var plotData: ChartData { pieData ?? data }
+    var plotType: ChartType { isPieZoomed ? .stackedBars : chartType }
 
     func reset() {
         dataCache.clear()
@@ -93,81 +61,76 @@ final class ChartPreviewLayer: LoomLayer {
         configuredRange = .null
         pieData = nil
         dragMode = nil
-        lastMiniKey = nil
-        lastHandleKey = nil
+        lastMiniToken = nil
         miniRedraws = 0
-        miniPlotLayer.contents = nil
-        leftHandleLayer.contents = nil
-        rightHandleLayer.contents = nil
     }
 
-    override func configure(_ e: Element, theme: LoomTheme) {
-        let s = e.style
-        self.theme = theme
-        self.palette = ChartPalette(theme: theme)
+    func configure(
+        data nextData: ChartData,
+        type nextType: ChartType,
+        options nextOptions: ChartOptions,
+        range configured: Value,
+        visible: Value
+    ) {
         let prevData = data
-        let nextData = chartRenderer?.resolveChartData(dataCache, x: s.axisX, series: s.series)
-            ?? dataCache.resolve(x: s.axisX, series: s.series)
-        let nextType = ChartType.parse(s.chartType)
-        let nextOptions = ChartOptions.parse(s.chartOptions)
         let changedData = nextData != prevData || nextType != chartType
         if changedData {
-            lastMiniKey = nil
+            lastMiniToken = nil
             pieData = nil
             dragMode = nil
         }
         if nextData.series.map(\.id) != prevData.series.map(\.id) {
             interactiveVisibleOverride = nil
         }
-        self.data = nextData
-        self.chartType = nextType
-        self.options = nextOptions
-        configuredRange = s.chartRange
+        data = nextData
+        chartType = nextType
+        options = nextOptions
+        configuredRange = configured
         selection.configure(ChartRange.parse(configuredRange, minRange: options.minRange), zoomed: options.zoomed, changedData: changedData)
         if !isPieZoomed {
             range = selection.range
         }
-        if let overrideIds = interactiveVisibleOverride, s.chartVisible == .null {
-            self.visibleMask = ChartVisibility.parse(.list(overrideIds.map { .string($0) }), series: nextData.series)
+        if let overrideIds = interactiveVisibleOverride, visible == .null {
+            visibleMask = ChartVisibility.parse(.list(overrideIds.map { .string($0) }), series: nextData.series)
         } else {
-            self.visibleMask = ChartVisibility.parse(s.chartVisible, series: nextData.series)
+            visibleMask = ChartVisibility.parse(visible, series: nextData.series)
         }
-        autoreleasepool { renderNow() }
     }
 
-    func updateRange(_ value: Value) {
-        guard value != configuredRange else { return }
+    func resolveData(x: Value, series: Value) -> ChartData {
+        dataCache.resolve(x: x, series: series)
+    }
+
+    func updateRange(_ value: Value) -> Bool {
+        guard value != configuredRange else { return false }
         configuredRange = value
         selection.configure(ChartRange.parse(value, minRange: options.minRange), zoomed: options.zoomed, changedData: false)
-        guard !isPieZoomed, range != selection.range else { return }
+        guard !isPieZoomed, range != selection.range else { return false }
         range = selection.range
-        layoutSelectionChrome()
+        return true
     }
 
     func applyInteractiveVisible(_ ids: [String]) {
         interactiveVisibleOverride = ids
         visibleMask = ChartVisibility.parse(.list(ids.map { .string($0) }), series: data.series)
-        renderNow()
+        lastMiniToken = nil
     }
 
     func beginPieZoom(data: ChartData, range: ClosedRange<Double>) {
         pieData = data
         self.range = range
-        lastMiniKey = nil
-        renderNow()
+        lastMiniToken = nil
     }
 
     func endPieZoom() {
         pieData = nil
         range = selection.range
-        lastMiniKey = nil
-        renderNow()
+        lastMiniToken = nil
     }
 
     func setInteractiveRange(_ range: ClosedRange<Double>) {
         self.range = range
         if !isPieZoomed { selection.select(range) }
-        layoutSelectionChrome()
     }
 
     func selectAdjacentPage(_ offset: Int) -> ClosedRange<Double>? {
@@ -180,150 +143,73 @@ final class ChartPreviewLayer: LoomLayer {
         return next
     }
 
-    private func snapped(_ range: ClosedRange<Double>) -> ClosedRange<Double> {
+    func snapped(_ range: ClosedRange<Double>) -> ClosedRange<Double> {
         guard let pieData else { return range }
         let center = (range.lowerBound + range.upperBound) / 2
         return ChartMath.pagedRange(index: ChartMath.pagedIndex(center: center, count: pieData.count), count: pieData.count)
     }
 
-    override func layoutSublayers() {
-        super.layoutSublayers()
-        if bounds.width > 0 && bounds.height > 0 {
-            renderNow()
-        }
-    }
-
-    private func previewRect() -> CGRect {
+    func previewRect() -> CGRect {
         CGRect(
-            x: ChartPreviewLayer.sideInset,
-            y: ChartPreviewLayer.verticalInset,
-            width: max(1, bounds.width - ChartPreviewLayer.sideInset * 2),
-            height: max(1, bounds.height - ChartPreviewLayer.verticalInset * 2)
+            x: ChartPreviewModel.sideInset,
+            y: ChartPreviewModel.verticalInset,
+            width: max(1, bounds.width - ChartPreviewModel.sideInset * 2),
+            height: max(1, bounds.height - ChartPreviewModel.verticalInset * 2)
         )
     }
 
-    private func renderNow() {
-        guard bounds.width > 1 && bounds.height > 1 else { return }
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        defer { CATransaction.commit() }
-
+    func miniPlotInput(scale: CGFloat) -> ChartPlotInput? {
+        let data = plotData
+        let chartType = plotType
+        guard !data.isEmpty else { return nil }
         let pr = previewRect()
-        clipLayer.frame = pr
-        clipLayer.cornerRadius = options.style.isGlass ? 9 : 6
-        frameLayer.cornerRadius = options.style.isGlass ? 9 : 6
-        renderMiniPlot(rect: pr)
-        updateChromeStyle()
-        layoutSelectionChrome()
-    }
-
-    private func renderMiniPlot(rect pr: CGRect) {
-        let data = pieData ?? self.data
-        let chartType: ChartType = isPieZoomed ? .stackedBars : self.chartType
-        let series = data.series
-        guard !data.isEmpty, pr.width > 1, pr.height > 1 else {
-            miniPlotLayer.contents = nil
-            lastMiniKey = nil
-            return
-        }
-        let scale = max(1, contentsScale)
-        let key = MiniKey(size: pr.size, scale: scale, space: rasterSpace, type: chartType, dualAxis: options.dualAxis, visibleMask: visibleMask,
-                          themeIdentity: theme.identity, dataCount: data.count, seriesCount: series.count)
-        guard key != lastMiniKey else { return }
-        lastMiniKey = key
-        miniRedraws += 1
-
+        guard pr.width > 1, pr.height > 1 else { return nil }
         let type: ChartType = chartType == .pie ? .percent : chartType == .bars ? .stackedBars : chartType
-        let weights = series.indices.map { $0 < visibleMask.count && !visibleMask[$0] ? 0.0 : 1.0 }
+        let weights = data.series.indices.map { $0 < visibleMask.count && !visibleMask[$0] ? 0.0 : 1.0 }
         let yBounds = ChartMath.visibleYRange(data: data, type: type, visible: visibleMask, weights: weights, window: 0..<data.count, dualAxis: options.dualAxis)
-        let colors = series.enumerated().map { palette.seriesColor($0.element, index: $0.offset, theme: theme) }
-        let input = ChartPlotInput(data: data, type: type, size: pr.size, scale: scale, range: 0...1,
-                                   left: yBounds.left, right: yBounds.right, weights: weights, preview: true)
-        miniPlotLayer.frame = CGRect(origin: .zero, size: pr.size)
-        miniPlotLayer.contentsScale = input.scale
-        miniPlotLayer.contents = ChartPlotGeometry().preview(input, colors: colors, space: rasterSpace)
+        return ChartPlotInput(
+            data: data, type: type, size: pr.size, scale: max(1, scale), range: 0...1,
+            left: yBounds.left, right: yBounds.right, weights: weights, preview: true
+        )
     }
 
-    private func updateChromeStyle() {
-        let isGlass = options.style.isGlass
-        let tint = isGlass ? palette.previewTint.copy(alpha: 0.64) : palette.previewTint
-        leftTintLayer.backgroundColor = tint
-        rightTintLayer.backgroundColor = tint
-        leftTintLayer.cornerRadius = clipLayer.cornerRadius
-        rightTintLayer.cornerRadius = clipLayer.cornerRadius
-        frameLayer.borderColor = palette.previewFrame
+    func noteMiniRedraw(token: String) -> Bool {
+        guard token != lastMiniToken else { return false }
+        lastMiniToken = token
+        miniRedraws += 1
+        return true
     }
 
-    private func updateHandleImage(size: CGSize) {
-        let scale = max(1, contentsScale)
-        let key = HandleKey(size: size, style: options.style, theme: theme.identity, scale: scale, space: rasterSpace)
-        guard key != lastHandleKey else { return }
-        lastHandleKey = key
-
-        let padding = Self.handlePadding
-        let width = Int(ceil((size.width + 2 * padding) * scale))
-        let height = Int(ceil((size.height + 2 * padding) * scale))
-        guard let bitmap = LoomBitmap(width: width, height: height, space: rasterSpace) else { return }
-        let context = bitmap.context
-        context.translateBy(x: 0, y: CGFloat(height))
-        context.scaleBy(x: scale, y: -scale)
-
-        let isGlass = options.style.isGlass
-        let canvas = CALayer()
-        canvas.frame = CGRect(x: 0, y: 0, width: CGFloat(width) / scale, height: CGFloat(height) / scale)
-        let shape = CALayer()
-        shape.frame = CGRect(origin: CGPoint(x: padding, y: padding), size: size)
-        shape.contentsScale = scale
-        shape.cornerRadius = isGlass ? 4 : 1
-        shape.backgroundColor = isGlass ? palette.previewHandle : LoomTheme.rgb(0xFFFFFF)
-        shape.borderColor = palette.isDark ? LoomTheme.rgb(0xFFFFFF, 0.2) : LoomTheme.rgb(0x000000, 0.1)
-        shape.borderWidth = isGlass ? 0.5 : 0
-        shape.shadowColor = LoomTheme.rgb(0x000000)
-        shape.shadowOffset = CGSize(width: 0, height: -0.5)
-        shape.shadowRadius = 1.5
-        shape.shadowOpacity = isGlass ? (palette.isDark ? 0.35 : 0.18) : 0
-        canvas.addSublayer(shape)
-        canvas.render(in: context)
-
-        let image = bitmap.makeImage()
-        for handle in [leftHandleLayer, rightHandleLayer] {
-            handle.contents = image
-            handle.contentsScale = scale
-        }
-    }
-
-    private func layoutSelectionChrome() {
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        defer { CATransaction.commit() }
-
+    func chromeLayout() -> ChromeLayout {
         let pr = previewRect()
         let selMin = CGFloat(range.lowerBound) * pr.width
         let selMax = CGFloat(range.upperBound) * pr.width
         let selW = max(0, selMax - selMin)
         let tintInset: CGFloat = 10
-        leftTintLayer.frame = CGRect(x: 0, y: 0, width: selMin + tintInset, height: pr.height)
-        rightTintLayer.frame = CGRect(x: selMax - tintInset, y: 0, width: pr.width - selMax + tintInset, height: pr.height)
-        frameLayer.frame = CGRect(x: pr.minX + selMin, y: pr.minY, width: selW, height: pr.height)
-
         let isGlass = options.style.isGlass
         let handleWidth: CGFloat = isGlass ? 8 : 2
         let handleHeight: CGFloat = isGlass ? max(0, pr.height - 8) : 16
         let handleY = floor((pr.height - handleHeight) * 0.5)
         let size = CGSize(width: handleWidth, height: handleHeight)
-        updateHandleImage(size: size)
-        let padding = Self.handlePadding
-        leftHandleLayer.frame = CGRect(origin: CGPoint(x: 4, y: handleY), size: size).insetBy(dx: -padding, dy: -padding)
-        rightHandleLayer.frame = CGRect(origin: CGPoint(x: selW - 4 - handleWidth, y: handleY), size: size).insetBy(dx: -padding, dy: -padding)
+        let padding = ChartPreviewModel.handlePadding
+        return ChromeLayout(
+            preview: pr,
+            leftTint: CGRect(x: 0, y: 0, width: selMin + tintInset, height: pr.height),
+            rightTint: CGRect(x: selMax - tintInset, y: 0, width: pr.width - selMax + tintInset, height: pr.height),
+            frame: CGRect(x: pr.minX + selMin, y: pr.minY, width: selW, height: pr.height),
+            leftHandle: CGRect(origin: CGPoint(x: 4, y: handleY), size: size).insetBy(dx: -padding, dy: -padding),
+            rightHandle: CGRect(origin: CGPoint(x: selW - 4 - handleWidth, y: handleY), size: size).insetBy(dx: -padding, dy: -padding),
+            handleSize: size
+        )
     }
 
-    private func hitsLowerHandle(_ x: CGFloat, _ selMinX: CGFloat, _ selMaxX: CGFloat) -> Bool {
-        let hitR = ChartPreviewLayer.handleHitRadius
+    func hitsLowerHandle(_ x: CGFloat, _ selMinX: CGFloat, _ selMaxX: CGFloat) -> Bool {
+        let hitR = ChartPreviewModel.handleHitRadius
         return x - selMinX > -hitR * 1.5 && x - selMinX < min(hitR / 2, (selMaxX - selMinX) / 4)
     }
 
-    private func hitsUpperHandle(_ x: CGFloat, _ selMinX: CGFloat, _ selMaxX: CGFloat) -> Bool {
-        let hitR = ChartPreviewLayer.handleHitRadius
+    func hitsUpperHandle(_ x: CGFloat, _ selMinX: CGFloat, _ selMaxX: CGFloat) -> Bool {
+        let hitR = ChartPreviewModel.handleHitRadius
         return selMaxX - x > -hitR * 1.5 && selMaxX - x < min(hitR / 2, (selMaxX - selMinX) / 4)
     }
 
@@ -394,7 +280,7 @@ final class ChartPreviewLayer: LoomLayer {
         dragMode = nil
     }
 
-    func cursor(at point: CGPoint) -> NSCursor? {
+    func cursor(at point: CGPoint) -> ChartPreviewCursor? {
         let pr = previewRect()
         guard pr.contains(point) else { return nil }
         let selMinX = pr.minX + CGFloat(range.lowerBound) * pr.width
