@@ -1,4 +1,4 @@
-use super::{field, media, stage, text, window};
+use super::{access, drops, field, media, pinch, stage, text, window};
 use std::cell::Cell;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -59,6 +59,9 @@ pub fn recycle() {
     text::reset();
     media::reset();
     field::reset();
+    drops::reset();
+    access::reset();
+    pinch::reset();
     stage::reset();
     window::forget();
 }

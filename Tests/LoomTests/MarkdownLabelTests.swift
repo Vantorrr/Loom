@@ -24,6 +24,46 @@ final class MarkdownLabelTests: XCTestCase {
         XCTAssertEqual(linksOnly.links.map(\.range), [NSRange(location: 0, length: 16)])
     }
 
+    func testBackslashesBeforeLettersSurviveInLabelsAndTargets() {
+        let parsed = LoomMarkdown.parse(#"[C:\Users\me](file:\\server\share\)x)"#)
+        XCTAssertEqual(parsed.string, #"C:\Users\me"#)
+        XCTAssertEqual(parsed.links.map(\.target), [#"file:\server\share)x"#])
+    }
+
+    func testEscapedOpeningBracketsDoNotStartLinks() {
+        for source in [#"\[x](y)"#, #"a\[x](y)"#] {
+            let escaped = LoomMarkdown.parse(source)
+            XCTAssertEqual(escaped.string, source)
+            XCTAssertTrue(escaped.links.isEmpty)
+        }
+
+        let unescaped = LoomMarkdown.parse(#"\\[x](y)"#)
+        XCTAssertEqual(unescaped.string, #"\\x"#)
+        XCTAssertEqual(unescaped.links.map(\.range), [NSRange(location: 2, length: 1)])
+        XCTAssertEqual(unescaped.links.map(\.target), ["y"])
+    }
+
+    func testEscapedBackslashesCanPrecedeEscapedTerminators() {
+        let slashes = String(repeating: "\\", count: 3)
+        let source = "[\u{301}x" + slashes + "]y](地" + slashes + ")図)"
+        let parsed = LoomMarkdown.parse(source)
+        XCTAssertEqual(parsed.string, "\u{301}x\\]y")
+        XCTAssertEqual(parsed.links.map(\.range), [NSRange(location: 0, length: 5)])
+        XCTAssertEqual(parsed.links.map(\.target), ["地\\)図"])
+    }
+
+    func testEvenBackslashesDoNotEscapeBracketsOrTargetEnds() {
+        let linked = LoomMarkdown.parse(#"[a\\](x)"#)
+        XCTAssertEqual(linked.string, #"a\"#)
+        XCTAssertEqual(linked.links.map(\.range), [NSRange(location: 0, length: 2)])
+        XCTAssertEqual(linked.links.map(\.target), ["x"])
+        XCTAssertEqual(LoomMarkdown.parse(#"[a\\\](x)"#).string, #"[a\\\](x)"#)
+
+        let target = LoomMarkdown.parse(#"[x](a\\))"#)
+        XCTAssertEqual(target.string, "x)")
+        XCTAssertEqual(target.links.map(\.target), [#"a\"#])
+    }
+
     func testInnerLinkWinsWithoutCapturingSurroundingText() {
         let source = "[broken [outer [ok](a[b]) tail](b) [end](c)"
         for keep in [true, false] {
@@ -54,5 +94,19 @@ final class MarkdownLabelTests: XCTestCase {
         XCTAssertTrue(parsed.string == opens + label + "y")
         XCTAssertEqual(parsed.links.map(\.range), [NSRange(location: 20_000, length: 40_001), NSRange(location: 60_001, length: 1)])
         XCTAssertEqual(parsed.links.map(\.target), ["one", "two"])
+    }
+
+    func testEscapedLeadingBracketDoesNotStartLinkOrSwallowLaterLinks() {
+        let plain = LoomMarkdown.parse(#"\[foo](bar)"#)
+        XCTAssertEqual(plain.string, #"\[foo](bar)"#)
+        XCTAssertTrue(plain.links.isEmpty)
+
+        let even = LoomMarkdown.parse(#"\\[foo](bar)"#)
+        XCTAssertEqual(even.string, #"\\foo"#)
+        XCTAssertEqual(even.links.map(\.target), ["bar"])
+
+        let rich = LoomRichMarkdown.parse(#"\[a](x [b](c))"#)
+        XCTAssertEqual(rich.string, "[a](x b)")
+        XCTAssertEqual(rich.links.map(\.target), ["c"])
     }
 }

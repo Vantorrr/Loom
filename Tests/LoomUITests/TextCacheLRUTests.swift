@@ -15,6 +15,22 @@ final class TextCacheLRUTests: XCTestCase {
         return ts.layouts - before
     }
 
+    func testPrepareShapesOnlyWidthsNotCoveredByTheNaturalBox() throws {
+        let ts = TextSystem(theme: .light)
+        ts.sharedBoxes = nil
+        var label = key("")
+        label.spans = .list([
+            .record(["text": .string("Several "), "color": .string("accent")]),
+            .record(["text": .string("words on one line")]),
+        ])
+        ts.prepare([(label, [500, 300, 60])])
+        XCTAssertEqual(ts.layouts, 2)
+        let natural = try XCTUnwrap(ts.cachedBox(label, width: .greatestFiniteMagnitude))
+        XCTAssertTrue(ts.cachedBox(label, width: 300) === natural)
+        let narrow = try XCTUnwrap(ts.cachedBox(label, width: 60))
+        XCTAssertGreaterThan(narrow.lines.count, 1)
+    }
+
     func testEvictsTheLeastRecentlyUsedKey() {
         let ts = TextSystem(theme: .light)
         ts.sharedBoxes = nil
@@ -119,5 +135,24 @@ final class TextCacheLRUTests: XCTestCase {
         view.updateNow()
         let layer = try XCTUnwrap(view.element(id: "box")?.renderObject as? CALayer)
         XCTAssertNotNil(layer.animation(forKey: kCATransition))
+    }
+
+    func testAHashedKeyMatchesAFreshOneAndForgetsItsHashWhenTheContentChanges() {
+        let composed = key("Caf\u{E9}"), decomposed = key("Cafe\u{301}")
+        XCTAssertEqual(composed.hashingContentOnce(), decomposed)
+        XCTAssertEqual(composed.hashingContentOnce().hashValue, decomposed.hashValue)
+        XCTAssertEqual(composed.hashingContentOnce().hashingContentOnce().hashValue, composed.hashValue)
+
+        var changed = composed.hashingContentOnce()
+        changed.text = "Tea"
+        XCTAssertNil(changed.contentHash.value)
+        XCTAssertEqual(changed.hashingContentOnce(), key("Tea"))
+        XCTAssertEqual(changed.hashingContentOnce().hashValue, key("Tea").hashValue)
+
+        changed = changed.hashingContentOnce()
+        changed.spans = .list([.record(["text": "Tea"])])
+        XCTAssertNil(changed.contentHash.value)
+        XCTAssertNotEqual(changed, key("Tea"))
+        XCTAssertEqual(changed.hashingContentOnce().hashValue, changed.hashValue)
     }
 }

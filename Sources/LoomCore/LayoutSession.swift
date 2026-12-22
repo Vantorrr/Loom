@@ -6,6 +6,7 @@ public final class LoomLayoutSession {
     public var keptElements: [Element] = []
     public private(set) var rowGeneration = 0
     private let visibleRowsOnly: Bool
+    private lazy var appearances = runtime.document.hasAppearanceHandlers ? LoomAppearanceTracker() : nil
     private var layoutScale: CGFloat?
     private var placedRows: [PlacedRow] = []
 
@@ -18,6 +19,10 @@ public final class LoomLayoutSession {
                               lazy: visibleRowsOnly, libraries: libraries ?? .standard, trust: trust,
                               spanTextLayout: measurer as? LoomSpanTextLayout, imageSizes: imageSizes)
         engine = LayoutEngine(measurer: measurer)
+    }
+
+    public func runAppearanceHandlers() -> Bool {
+        appearances?.update(runtime, engine: engine) ?? false
     }
 
     public func layout(in viewport: CGSize) -> Element {
@@ -205,10 +210,7 @@ public final class LoomLayoutSession {
                       let index = placed.rows.index(ofRealizedRow: placed.row) else { return nil }
                 return (placed, index, window.position(of: index) + placed.translation)
             }
-            var ranks = [Int?](repeating: nil, count: survivors.count)
-            let order = survivors.indices.sorted { (survivors[$0].position, $0) < (survivors[$1].position, $1) }
-            for (rank, index) in order.enumerated() { ranks[index] = rank }
-            guard let stable = LoomListAnchor.stable(ranks) else { return nil }
+            guard let stable = LoomListAnchor.stablePosition(count: survivors.count, at: { survivors[$0].position }) else { return nil }
             let (placed, index, _) = survivors[stable]
             return RowAnchor(rows: placed.rows, scroll: visible.scroll, element: placed.row, row: index, distance: 0, position: placed.position, offset: visible.offset)
         }

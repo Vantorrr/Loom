@@ -5,6 +5,16 @@ struct Prelude {
     let text: String
     let libraries: LoomLibraries
 
+    private static var known: [URL: Prelude] = [:]
+
+    static func cached(_ file: URL?) throws -> Prelude {
+        guard let file else { return try Prelude(nil) }
+        if let made = known[file] { return made }
+        let made = try Prelude(file)
+        known[file] = made
+        return made
+    }
+
     init(_ file: URL?) throws {
         guard let file else {
             text = ""
@@ -93,7 +103,11 @@ struct Prelude {
                                     optional: f.optional ?? 0, kind: kind, access: access, returnType: f.returnType, summary: f.summary)
             }))
         }
-        return LoomLibraries.standard.merged(with: declared)
+        let registry = LoomLibraries.standard.merged(with: declared)
+        if registry.function("ui.pass", kind: .action) != nil {
+            registry.implementAction("ui.pass") { _, call in (call.origin as? Screen)?.passEvent() }
+        }
+        return registry
     }
 }
 
@@ -108,11 +122,26 @@ final class Environment: LoomEnvironment {
 
     static func parse(_ text: String) throws -> [String: String] {
         var result: [String: String] = [:]
-        for line in text.split(separator: "\n") where line.hasPrefix("\"") {
+        for line in text.split(whereSeparator: { $0 == "\n" || $0 == "\r\n" }) where line.hasPrefix("\"") {
             let body = line.trimmingCharacters(in: .whitespaces)
             guard body.hasSuffix(";"), let pair = body.range(of: "\" = \"") else { throw Failure("bad string line: \(line)") }
             func clean(_ s: Substring) -> String {
-                s.replacingOccurrences(of: "\\n", with: "\n").replacingOccurrences(of: "\\\"", with: "\"").replacingOccurrences(of: "\\\\", with: "\\")
+                var scalars = s.unicodeScalars.makeIterator()
+                var decoded = String.UnicodeScalarView()
+                while let scalar = scalars.next() {
+                    guard scalar == "\\", let following = scalars.next() else {
+                        decoded.append(scalar)
+                        continue
+                    }
+                    switch following {
+                    case "n": decoded.append("\n")
+                    case "\\", "\"": decoded.append(following)
+                    default:
+                        decoded.append(scalar)
+                        decoded.append(following)
+                    }
+                }
+                return String(decoded)
             }
             result[clean(body[body.index(after: body.startIndex)..<pair.lowerBound])] = clean(body[pair.upperBound...].dropLast(2))
         }

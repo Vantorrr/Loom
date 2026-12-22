@@ -14,6 +14,19 @@ struct GPUIRadii: Equatable {
     var bottomRight: Float = 0
     var bottomLeft: Float = 0
 
+    init(topLeft: Float = 0, topRight: Float = 0, bottomRight: Float = 0, bottomLeft: Float = 0) {
+        self.topLeft = topLeft
+        self.topRight = topRight
+        self.bottomRight = bottomRight
+        self.bottomLeft = bottomLeft
+    }
+
+    init(all radius: Float) { self.init(topLeft: radius, topRight: radius, bottomRight: radius, bottomLeft: radius) }
+
+    func scaled(by ratio: Float) -> GPUIRadii {
+        GPUIRadii(topLeft: topLeft * ratio, topRight: topRight * ratio, bottomRight: bottomRight * ratio, bottomLeft: bottomLeft * ratio)
+    }
+
     var isZero: Bool { topLeft == 0 && topRight == 0 && bottomRight == 0 && bottomLeft == 0 }
 }
 
@@ -91,6 +104,48 @@ struct GPUIPath: Equatable {
     var dashes: [Float] = []
 }
 
+struct GPUIGlassLook: Equatable {
+    var blur: Float = 0
+    var chroma: Float = 1
+    var level: Float = 0
+    var slope: Float = 1
+    var bend: Float = 0
+    var rim: Float = 0
+    var tintLift: Float = 0
+
+    static let lightGlass = GPUIGlassLook(blur: 5.5, chroma: 1.19, level: 0.4, slope: 0.635, bend: -0.043, rim: 0.3, tintLift: 0.08)
+    static let darkGlass = GPUIGlassLook(blur: 5.5, chroma: 1.12, level: 0.1255, slope: 1, bend: -0.4, rim: 0.21)
+    static let lightVisual = GPUIGlassLook(blur: 30, chroma: 0.19, level: 0.78, slope: 0.205, bend: -0.012)
+    static let darkVisual = GPUIGlassLook(blur: 30, chroma: 0.87, level: 0.106, slope: 0.54, bend: 0.014)
+
+    mutating func lift(for tint: UInt32) {
+        let alpha = Float(tint & 0xFF) / 255
+        guard tintLift > 0, alpha > 0, alpha < 0.9 else { return }
+        let light = Float(tint >> 24) * 0.2126 + Float(tint >> 16 & 0xFF) * 0.7152 + Float(tint >> 8 & 0xFF) * 0.0722
+        level += tintLift * light / 255 * alpha / (1 - alpha)
+        tintLift = 0
+    }
+}
+
+struct GPUIBackdrop: Equatable {
+    var rect: CGRect
+    var radii = GPUIRadii.zero
+    var look = GPUIGlassLook()
+    var tint: UInt32 = 0
+    var fallback: UInt32
+    var isLinear = false
+}
+
+struct GPUICastShadow: Equatable {
+    var x: Float
+    var y: Float
+    var blur: Float
+    var color: UInt32
+    var hidesContent = false
+}
+
+enum GPUIBlend: UInt32 { case softLight, imageSoftLight }
+
 enum GPUIItem: Equatable {
     case quad(GPUIQuad)
     case gradient(GPUIGradient)
@@ -106,6 +161,13 @@ enum GPUIItem: Equatable {
     case beginMask
     case maskContent
     case endMask
+    case backdrop(GPUIBackdrop)
+    case beginShadow(GPUICastShadow)
+    case endShadow
+    case pushBlend(GPUIBlend, Float)
+    case popBlend
+    case pushLayer
+    case popLayer
 }
 
 struct GPUIImageUpload {
@@ -148,7 +210,7 @@ enum GPUIColor {
 
     static func unpacked(_ color: UInt32) -> CGColor {
         func channel(_ shift: UInt32) -> CGFloat { CGFloat(color >> shift & 0xFF) / 255 }
-        return CGColor(srgbRed: channel(24), green: channel(16), blue: channel(8), alpha: channel(0))
+        return CGColor.loomSRGB(red: channel(24), green: channel(16), blue: channel(8), alpha: channel(0))
     }
 
     static func faded(_ color: UInt32, _ opacity: Float) -> UInt32 {
@@ -161,30 +223,89 @@ enum GPUIColor {
 final class GPUIDisplayEncoder: GPUIDisplaySink {
     private var writer = GPUIDisplayListWriter()
     private var pixels: [(wordOffset: Int, data: Data)] = []
-    var hasPixels: Bool { !pixels.isEmpty }
+    private var sequence: UInt64 = 0
+    private var base: UInt64 = 0
+    private var count = 0
+    private var lastCount = 0
+    private var kept: Range<Int>?
+    private(set) var changes = false
 
     func begin(sequence: UInt64, time: Double) {
+        if changes { base = self.sequence }
+        self.sequence = sequence
+        lastCount = count
+        count = 0
+        kept = nil
+        changes = false
         pixels.removeAll()
         writer.begin(sequence: sequence, time: time)
     }
 
     func register(_ image: GPUIImageUpload) {
+        changes = true
         writer.register(image)
         pixels.append((writer.count, image.bgra))
     }
 
-    func register(path: GPUIResource, commands: [GPUIPathCommand]) { writer.register(path: path, commands: commands) }
+    func register(path: GPUIResource, commands: [GPUIPathCommand]) {
+        changes = true
+        writer.register(path: path, commands: commands)
+    }
+
     func register(glyph: GPUIGlyph) {
+        changes = true
         writer.register(glyph: glyph)
         pixels.append((writer.count, Data(glyph.pixels)))
     }
-    func register(text: GPUIText, as resource: GPUIResource) { writer.register(text: text, as: resource) }
-    func draw(_ item: GPUIItem) { writer.draw(item) }
-    func release(image: GPUIResource) { writer.release(image: image) }
-    func release(path: GPUIResource) { writer.release(path: path) }
-    func release(glyph: GPUIResource) { writer.release(glyph: glyph) }
-    func release(text: GPUIResource) { writer.release(text: text) }
-    func end() { writer.end() }
+
+    func register(text: GPUIText, as resource: GPUIResource) {
+        changes = true
+        writer.register(text: text, as: resource)
+    }
+
+    func keep(_ range: Range<Int>) {
+        guard !range.isEmpty else { return }
+        count += range.count
+        guard let last = kept, last.upperBound == range.lowerBound else {
+            kept = range
+            writer.keep(range, of: base)
+            return
+        }
+        kept = last.lowerBound ..< range.upperBound
+        writer.extendKeep(to: last.count + range.count)
+    }
+
+    func draw(_ item: GPUIItem) {
+        count += 1
+        kept = nil
+        changes = true
+        writer.draw(item)
+    }
+
+    func release(image: GPUIResource) {
+        changes = true
+        writer.release(image: image)
+    }
+
+    func release(path: GPUIResource) {
+        changes = true
+        writer.release(path: path)
+    }
+
+    func release(glyph: GPUIResource) {
+        changes = true
+        writer.release(glyph: glyph)
+    }
+
+    func release(text: GPUIResource) {
+        changes = true
+        writer.release(text: text)
+    }
+
+    func end() {
+        if (kept?.count ?? 0) != count || count != lastCount { changes = true }
+        writer.end()
+    }
 
     static func reusableCapacity(_ count: Int) -> Int {
         guard count > 1 << 17 else { return count }
@@ -195,10 +316,11 @@ final class GPUIDisplayEncoder: GPUIDisplaySink {
     func take() -> Data {
         var data = Data(capacity: Self.reusableCapacity(pixels.reduce(writer.count * 4) { $0 + $1.data.count }))
         var start = 0
-        for image in pixels {
-            writer.appendBytes(start ..< image.wordOffset, to: &data)
-            data.append(image.data)
-            start = image.wordOffset
+        for index in pixels.indices {
+            writer.appendBytes(start ..< pixels[index].wordOffset, to: &data)
+            data.append(pixels[index].data)
+            pixels[index].data = Data()
+            start = pixels[index].wordOffset
         }
         writer.appendBytes(start ..< writer.count, to: &data)
         pixels.removeAll()
@@ -212,7 +334,9 @@ private struct GPUIDisplayListWriter {
         case pushClip, popClip, pushOpacity, popOpacity, pushTransform, popTransform
         case registerImage, releaseImage, registerPath, releasePath
         case registerGlyph, releaseGlyph, registerText, releaseText, text, registerColorGlyph
+        case keep = 32
         case radialGradient = 64, sweepGradient, beginMask, maskContent, endMask
+        case backdrop, beginShadow, endShadow, pushBlend, popBlend, pushLayer, popLayer
     }
 
     private var words = ContiguousArray<UInt32>()
@@ -265,6 +389,15 @@ private struct GPUIDisplayListWriter {
         wide(sequence)
         wide(time.bitPattern)
     }
+
+    mutating func keep(_ range: Range<Int>, of base: UInt64) {
+        record(.keep, 16)
+        wide(base)
+        word(UInt32(range.lowerBound))
+        word(UInt32(range.count))
+    }
+
+    mutating func extendKeep(to count: Int) { words[words.count - 1] = UInt32(count) }
 
     mutating func register(_ image: GPUIImageUpload) {
         record(.registerImage, 28 + image.bgra.count)
@@ -401,6 +534,34 @@ private struct GPUIDisplayListWriter {
         case .beginMask: record(.beginMask)
         case .maskContent: record(.maskContent)
         case .endMask: record(.endMask)
+        case let .backdrop(backdrop):
+            record(.backdrop, 68)
+            rect(backdrop.rect)
+            radii(backdrop.radii)
+            scalar(backdrop.look.blur)
+            scalar(backdrop.look.chroma)
+            scalar(backdrop.look.level)
+            scalar(backdrop.look.slope)
+            scalar(backdrop.look.bend)
+            word(backdrop.tint)
+            word(backdrop.fallback)
+            word(backdrop.isLinear ? 1 : 0)
+            scalar(backdrop.look.rim)
+        case let .beginShadow(shadow):
+            record(.beginShadow, 20)
+            scalar(shadow.x)
+            scalar(shadow.y)
+            scalar(shadow.blur)
+            word(shadow.color)
+            word(shadow.hidesContent ? 1 : 0)
+        case .endShadow: record(.endShadow)
+        case let .pushBlend(blend, opacity):
+            record(.pushBlend, 8)
+            word(blend.rawValue)
+            scalar(opacity)
+        case .popBlend: record(.popBlend)
+        case .pushLayer: record(.pushLayer)
+        case .popLayer: record(.popLayer)
         }
     }
 
