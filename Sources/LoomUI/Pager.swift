@@ -119,7 +119,8 @@ extension LoomView {
                 let neighborPage = pages[neighbor]
                 let resized = neighborPage.resizeDeferred
                 if resized { neighborPage.invalidateLayout() }
-                let pending = neighborPage.measuredFor == nil || neighborPage.needsLayout || neighborPage.subtreeNeedsLayout || layoutEngine.holdsLayout(in: neighborPage)
+                let pageSize = CGSize(width: width, height: max(0, e.frame.height - e.style.padding.vertical))
+                let pending = neighborPage.needsPageLayout(for: pageSize) || layoutEngine.holdsLayout(in: neighborPage)
                 if pending {
                     layOutHeldChanges()
                     if e.selectedPage == selected, e.pageCount == pages.count { e.pagerOffset = offset }

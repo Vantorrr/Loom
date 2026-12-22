@@ -110,6 +110,8 @@ final class ChatlistFoldersPagerTests: XCTestCase {
         XCTAssertEqual(pager.layoutChildren[1].frame.minX, pager.layoutChildren[0].frame.width)
         XCTAssertEqual(live.runtime.lazyForEaches.map(\.children.count).dropFirst().allSatisfy { $0 == 0 }, true)
         XCTAssertGreaterThan(live.runtime.lazyForEaches[0].children.count, 0)
+        XCTAssertFalse(pager.layoutChildren[0].needsPageLayout(for: pager.layoutChildren[0].frame.size))
+        XCTAssertTrue(pager.layoutChildren[1].needsPageLayout(for: pager.layoutChildren[1].frame.size))
     }
 
     func testHiddenFolderPatchesDoNotMeasureOffscreenRows() throws {

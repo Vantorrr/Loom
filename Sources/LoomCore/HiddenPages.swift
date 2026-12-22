@@ -1,3 +1,5 @@
+import Foundation
+
 extension Element {
     func showsPage(_ page: Element) -> Bool {
         if pageAttached(page) { return true }
@@ -5,6 +7,10 @@ extension Element {
         guard shown >= 0 else { return false }
         let pages = layoutChildren
         return shown < pages.count && pages[shown] === page
+    }
+
+    public func needsPageLayout(for size: CGSize) -> Bool {
+        awaitsMeasure || needsLayout || subtreeNeedsLayout || resizeDeferred || frame.size != size
     }
 
     public var hiddenPage: Element? {
