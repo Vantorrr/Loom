@@ -125,5 +125,8 @@ if portableOnly {
     package.targets.append(.systemLibrary(name: "LoomZlib"))
     package.targets.append(.testTarget(name: "LoomAssetTests", dependencies: ["LoomAssetCore", "LoomAssetClient", "LoomAssetWire"],
                                        exclude: ["AssetPagingTests.swift", "AssetServiceTests.swift", "CMSSignerRecordTests.swift"]))
+    package.targets.append(.target(name: "LoomUI", dependencies: ["LoomCore", "LoomGeometry"], path: "Sources/LoomUI", sources: ["Glass.swift", "GlassGroup.swift", "GlassPlacementMotion.swift", "GlassPressMedia.swift", "GlassSegments.swift", "GlassTouch.swift", "GlassWave.swift"]))
+    package.targets.append(.testTarget(name: "LoomUITests", dependencies: ["LoomUI", "LoomCore", "LoomCompiler", "LoomGeometry"], path: "Tests/LoomUITests", sources: ["GlassPortableTests.swift"]))
+    package.products.append(.library(name: "LoomUI", targets: ["LoomUI"]))
     #endif
 }
