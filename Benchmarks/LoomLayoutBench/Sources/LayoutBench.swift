@@ -52,8 +52,12 @@ public final class LayoutBench {
     private func run(_ scenario: Scenario, _ document: Document, probes: Bool = false, snapshots: URL? = nil, dark: Bool = false) -> RunRecord {
         CommitMeter.shared.probes = probes
         LoomCaches.purge()
+        let replay = snapshots != nil
+        if replay { SnapshotReplay.begin(UInt64(scenario.seed)) }
+        defer { if replay { SnapshotReplay.end() } }
         var start = CACurrentMediaTime()
         let stage = Stage(document: document, scenario: scenario, start: start)
+        if replay { stage.replayTick = 0 }
         if dark { stage.switchTheme(dark: true) }
         defer {
             stage.close()
@@ -70,6 +74,7 @@ public final class LayoutBench {
         _ = MainLoop.shared.run(until: CACurrentMediaTime() + 0.02)
 
         let gpu = options.paced && !probes ? GPUClock.milliseconds() : nil
+        _ = stage.takeEncodingTimes()
         let recorder = Recorder(stage.view)
         let meter = ProcessMeter()
         var samples: [FrameSample] = []
@@ -87,9 +92,11 @@ public final class LayoutBench {
         }
         var counters = recorder.finish(frames: options.frames)
         meter.finish(frames: options.frames, into: &counters)
-        if probes, options.paced { counters.idleSubmissions = idleSubmissions(stage, from: origin + Double(options.frames) * Stage.period) }
         if let gpu { counters.gpu = max(0, GPUClock.milliseconds() - gpu) / Double(options.frames) }
-        return RunRecord(frames: samples, counters: counters)
+        let encodingTimes = stage.takeEncodingTimes()
+        if probes, options.paced { counters.idleSubmissions = idleSubmissions(stage, from: origin + Double(options.frames) * Stage.period) }
+        let settled = counters.idleSubmissions < 0 ? nil : still(stage)
+        return RunRecord(frames: samples, counters: counters, encodingTimes: encodingTimes, still: settled)
     }
 
     private func measureFrame(_ stage: Stage, _ scenario: Scenario, _ frame: Int, target: CFTimeInterval, deadline: CFTimeInterval, _ recorder: Recorder) -> FrameSample {
@@ -119,6 +126,8 @@ public final class LayoutBench {
             sample.commit = (CACurrentMediaTime() - committing) * 1000
             if let pass = stage.presentMirror() {
                 sample.mirror = pass.walk + pass.encode
+                sample.copying = pass.walk
+                sample.recording = pass.encode
                 sample.submit = pass.submit
                 recorder.submitted(pass.submissions)
             }
@@ -145,6 +154,20 @@ public final class LayoutBench {
             _ = MainLoop.shared.run(until: 0)
         }
         return Double(after - before) / 60
+    }
+
+    private func still(_ stage: Stage) -> MirrorStages {
+        let start = stage.now
+        _ = stage.takeEncodingTimes()
+        let samples = (1...options.frames).compactMap { frame -> FrameSample? in
+            let deadline = CACurrentMediaTime() + Stage.period
+            stage.advance(to: start + Double(frame) * Stage.period)
+            CATransaction.flush()
+            let pass = stage.presentMirror()
+            _ = MainLoop.shared.run(until: deadline)
+            return pass.map { FrameSample(copying: $0.walk, recording: $0.encode) }
+        }
+        return MirrorStages(samples, encodingTimes: stage.takeEncodingTimes())
     }
 
     private func settle(_ stage: Stage, from time: CFTimeInterval) -> CFTimeInterval {

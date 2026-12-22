@@ -52,6 +52,7 @@ public enum LoomHeadless {
     }
 
     private static func layers(_ root: CALayer, masked: Bool) -> CGImage? {
+        guard #available(macOS 10.14, *) else { return nil }
         let side = pixels(root.bounds.size)
         guard side.width > 0, side.height > 0, let device, let queue, let copy = LoomLayerCopy(root, presentation: true)?.make() else { return nil }
         guard let texture = LoomElementCapture.clearedTexture(width: side.width, height: side.height, mipmapped: false, device: device, queue: queue) else { return nil }
@@ -117,7 +118,7 @@ public enum LoomHeadless {
         let animations = layer.animationKeys().map { " anim=\($0.joined(separator: ","))" } ?? ""
         let fill = layer.backgroundColor.map { " bg=\(String(kinds.color($0), radix: 16))" } ?? ""
         let frame = layer.frame
-        lines.append(String(repeating: " ", count: depth) + "\(type(of: layer))\(owner) [\(frame.minX),\(frame.minY) \(frame.width)x\(frame.height)] \(kinds.kind(of: layer))\(fill)\(contents)\(marks)\(animations)")
+        lines.append(String(repeating: " ", count: depth) + "\(type(of: layer))\(owner) [\(frame.minX),\(frame.minY) \(frame.width)x\(frame.height)] \(kinds.classify(layer).kind)\(fill)\(contents)\(marks)\(animations)")
         for child in layer.sublayers ?? [] { describe(child, depth: depth + 1, kinds: kinds, into: &lines) }
     }
 }
