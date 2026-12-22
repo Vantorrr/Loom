@@ -27,6 +27,10 @@ final class LoomTextFills {
         _ = takeEmpty(rect)
     }
 
+    func remember(_ rect: CGRect) {
+        _ = takeEmpty(rect)
+    }
+
     private func takeEmpty(_ rect: CGRect) -> Bool {
         guard let known = painted, known.count < Self.trackedLimit else {
             painted = nil

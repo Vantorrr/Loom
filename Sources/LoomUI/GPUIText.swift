@@ -261,10 +261,15 @@ final class GPUIText: GPUIDrawing {
     let spots: [Spot]
     let glyphs: [GPUIGlyph]
     let layered: Bool
+    let lineRanges: [Range<Int>]
+    let left: CGFloat
+    let top: CGFloat
+    let scale: CGFloat
+    let color: UInt32
     private let draw: () -> CGImage?
     private(set) lazy var picture: CGImage? = draw()
 
-    private init(width: Int, height: Int, spots: [Spot], layered: Bool, draw: @escaping () -> CGImage?) {
+    private init(width: Int, height: Int, spots: [Spot], layered: Bool, lineRanges: [Range<Int>] = [], left: CGFloat = 0, top: CGFloat = 0, scale: CGFloat = 1, color: UInt32 = 0, draw: @escaping () -> CGImage?) {
         self.width = width
         self.height = height
         self.spots = spots
@@ -275,6 +280,11 @@ final class GPUIText: GPUIDrawing {
             return spot.glyph
         }
         self.layered = layered
+        self.lineRanges = lineRanges
+        self.left = left
+        self.top = top
+        self.scale = scale
+        self.color = color
         self.draw = draw
     }
 
@@ -283,19 +293,29 @@ final class GPUIText: GPUIDrawing {
         return CGSize(width: CGFloat(width) / density, height: CGFloat(height) / density)
     }
 
-    static func make(_ box: TextBox, color: CGColor, plan: TextRasterizer.Plan, scale: CGFloat) -> GPUIText? {
+    static func make(_ box: TextBox, color: CGColor, plan: TextRasterizer.Plan, scale: CGFloat, previousBox: TextBox? = nil, previous: GPUIText? = nil) -> GPUIText? {
         if let known = box.gpuiText, known.key == plan.key, known.refused || known.text != nil { return known.text }
         var spots: [Spot] = []
+        var lineRanges: [Range<Int>] = []
         let text: GPUIText?
         if let pixels = pixels(plan, scale: scale) {
             let at = TextLayer.origin(box, bounds: CGRect(origin: .zero, size: plan.size), inset: plan.inset, align: plan.align)
             let left = at.x + (plan.mode == 0 ? TextLayer.outset.width : 0), top = at.y + TextLayer.outset.height
-            if let refusal = refusal(box) ?? place(box, color: color, left: left, top: top, width: pixels.width, height: pixels.height, scale: scale, into: &spots) {
+            let reuse = previous.flatMap { old -> (GPUIText, Int)? in
+                guard let previousBox, box.continues(previousBox), old.lineRanges.count == previousBox.lines.count,
+                      old.width == pixels.width, old.left == left, old.top == top, old.scale == scale, old.color == GPUIColor.packed(color) else { return nil }
+                var kept = 0
+                while kept < min(box.lines.count, previousBox.lines.count), box.lines[kept] === previousBox.lines[kept], box.origins[kept] == previousBox.origins[kept] {
+                    kept += 1
+                }
+                return kept > 0 ? (old, kept) : nil
+            }
+            if let refusal = refusal(box) ?? place(box, color: color, left: left, top: top, width: pixels.width, height: pixels.height, scale: scale, into: &spots, lineRanges: &lineRanges, reuse: reuse) {
                 refused[refusal, default: 0] += 1
                 text = nil
             } else {
                 made += 1
-                text = GPUIText(width: pixels.width, height: pixels.height, spots: spots, layered: !box.backgrounds.isEmpty) { TextRasterizer.raster(plan, box: box, color: color, scale: scale) }
+                text = GPUIText(width: pixels.width, height: pixels.height, spots: spots, layered: !box.backgrounds.isEmpty, lineRanges: lineRanges, left: left, top: top, scale: scale, color: GPUIColor.packed(color)) { TextRasterizer.raster(plan, box: box, color: color, scale: scale) }
             }
         } else {
             refused[.size, default: 0] += 1
@@ -338,7 +358,8 @@ final class GPUIText: GPUIDrawing {
     private static func place(_ box: TextBox, color: CGColor, key: PlacedKey) -> (text: GPUIText, area: CGRect)? {
         var spots: [Spot] = []
         let refusal = box.backgrounds.isEmpty ? refusal(box) : .background
-        if let refusal = refusal ?? place(box, color: color, left: key.x / key.scale, top: key.y / key.scale, width: 0, height: 0, scale: key.scale, into: &spots) {
+        var lineRanges: [Range<Int>] = []
+        if let refusal = refusal ?? place(box, color: color, left: key.x / key.scale, top: key.y / key.scale, width: 0, height: 0, scale: key.scale, into: &spots, lineRanges: &lineRanges) {
             refused[refusal, default: 0] += 1
             return nil
         }
@@ -408,7 +429,7 @@ final class GPUIText: GPUIDrawing {
         return spots
     }
 
-    private static func place(_ box: TextBox, color: CGColor, left: CGFloat, top: CGFloat, width: Int, height: Int, scale: CGFloat, into spots: inout [Spot]) -> Refusal? {
+    private static func place(_ box: TextBox, color: CGColor, left: CGFloat, top: CGFloat, width: Int, height: Int, scale: CGFloat, into spots: inout [Spot], lineRanges: inout [Range<Int>], reuse: (GPUIText, Int)? = nil) -> Refusal? {
         let smooth = box.smoothFonts(at: scale)
         let base = GPUIColor.packed(color)
         let fontKey = kCTFontAttributeName as NSString, delegateKey = kCTRunDelegateAttributeName as NSString
@@ -419,7 +440,14 @@ final class GPUIText: GPUIDrawing {
         }
         var glyphs: [CGGlyph] = []
         var positions: [CGPoint] = []
-        for (line, origin) in zip(box.lines, box.origins) {
+        for (index, pair) in zip(box.lines, box.origins).enumerated() {
+            let line = pair.0, origin = pair.1
+            let start = spots.count
+            if let reuse, index < reuse.1, index < reuse.0.lineRanges.count {
+                spots.append(contentsOf: reuse.0.spots[reuse.0.lineRanges[index]])
+                lineRanges.append(start..<spots.count)
+                continue
+            }
             for run in CTLineGetGlyphRuns(line) as? [CTRun] ?? [] {
                 let count = CTRunGetGlyphCount(run)
                 guard count > 0 else { continue }
@@ -464,6 +492,7 @@ final class GPUIText: GPUIDrawing {
                 guard let placed else { return .size }
                 spots.replaceSubrange(first..., with: placed)
             }
+            lineRanges.append(start..<spots.count)
         }
         return nil
     }

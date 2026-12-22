@@ -500,7 +500,7 @@ final class TextBox {
         if !quotes.isEmpty || !backgrounds.isEmpty {
             let fills = LoomTextFills(onEmptyCanvas: onEmptyCanvas && selection == nil)
             drawQuotes(in: ctx, fills: fills)
-            drawBackgrounds(in: ctx, fills: fills)
+            drawBackgrounds(in: ctx, fills: fills, within: visible)
         }
         let restore = !isolated || !images.isEmpty
         if restore { ctx.saveGState() }
@@ -524,7 +524,7 @@ final class TextBox {
             if restore { ctx.restoreGState() }
             return
         }
-        let spans = visible != nil ? inkSpans() : []
+        let spans = visible != nil ? inkSpans(within: visible) : []
         for (i, (line, o)) in zip(lines, origins).enumerated() {
             if let visible, i < spans.count, spans[i].bottom < visible.lowerBound || spans[i].top > visible.upperBound { continue }
             ctx.textPosition = o
@@ -546,7 +546,7 @@ final class TextBox {
     }
 
     private var drawsLineByLine: Bool {
-        key.host == nil && piece == nil && inkColors == nil && spoilers.isEmpty && images.isEmpty && quotes.isEmpty && legacyStrikes.isEmpty
+        key.host == nil && piece == nil && spoilers.isEmpty && images.isEmpty && quotes.isEmpty && legacyStrikes.isEmpty
             && !underlined && !backgrounds.contains { $0.badge }
     }
 
@@ -559,6 +559,10 @@ final class TextBox {
         let spans = Array(known) + zip(lines, origins).dropFirst(known.count).map { inkSpan($0, at: $1) }
         Self.inkLock.withLock { lineInk = spans }
         return spans
+    }
+
+    private func inkSpans(within visible: ClosedRange<CGFloat>?) -> [(top: CGFloat, bottom: CGFloat)] {
+        visible == nil ? [] : inkSpans()
     }
 
     private func inkSpan(_ line: CTLine, at origin: CGPoint) -> (top: CGFloat, bottom: CGFloat) {
@@ -964,10 +968,36 @@ final class TextBox {
                 TextBox.fillBlock(rects, color: color, in: ctx)
             }
         }
+
+        func intersects(_ visible: ClosedRange<CGFloat>) -> Bool {
+            switch self {
+            case let .rounded(rect, _), let .pill(rect):
+                return rect.maxY >= visible.lowerBound && rect.minY <= visible.upperBound
+            case let .block(rects):
+                return rects.contains { $0.maxY >= visible.lowerBound && $0.minY <= visible.upperBound }
+            }
+        }
+
+        func remember(_ fills: LoomTextFills) {
+            switch self {
+            case let .rounded(rect, _):
+                fills.remember(rect)
+            case let .pill(rect):
+                fills.note(rect)
+            case .block:
+                break
+            }
+        }
     }
 
-    func drawBackgrounds(in ctx: CGContext, fills: LoomTextFills = LoomTextFills()) {
-        for (figure, color) in backgroundFigures() { figure.fill(color, fills: fills, in: ctx) }
+    func drawBackgrounds(in ctx: CGContext, fills: LoomTextFills = LoomTextFills(), within visible: ClosedRange<CGFloat>? = nil) {
+        for (figure, color) in backgroundFigures() {
+            if let visible, !figure.intersects(visible) {
+                figure.remember(fills)
+                continue
+            }
+            figure.fill(color, fills: fills, in: ctx)
+        }
     }
 
     func backgroundFigures() -> [(figure: BackgroundFigure, color: CGColor)] {
