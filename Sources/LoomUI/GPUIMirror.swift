@@ -478,7 +478,13 @@ final class GPUIMirror {
                     state.checksOrder = false
                 }
             }
-            for sublayer in ordered {
+            let coverIndex = flattened == nil ? coveringIndex(of: ordered, in: state) : nil
+            for (index, sublayer) in ordered.enumerated() {
+                if let coverIndex, LoomGPUIMirrorWalk.skipsBelowCover(index: index, coverIndex: coverIndex),
+                   skipsCovered(sublayer, by: state.geometry.bounds) {
+                    statistics.skipped += 1
+                    continue
+                }
                 visit(sublayer, parent: state, space: space)
                 if sublayer === flattened { items.append(.popLayer) }
             }
@@ -706,7 +712,7 @@ final class GPUIMirror {
         let before = volatile
         let waits = state.isAnimated && !state.isStale && !state.isHostedGlass
         if !waits { refresh(state) }
-        guard !state.isHidden else { return }
+        guard !LoomGPUIMirrorWalk.skipsHidden(state.isHidden) else { return }
         statistics.visited += 1
         if state.isAnimated, staysOutside(state, of: parent, in: space) {
             statistics.skipped += 1
@@ -721,7 +727,9 @@ final class GPUIMirror {
         let placed = space.child(state.geometry, of: parent.geometry)
         guard !placed.facesAway else { return }
         let redrawn = state.takeRedraw()
-        if clean, !redrawn, state.opacity == state.emittedOpacity ? reuse(state, in: placed.space) || rewrap(state, in: placed.space) : rewrap(state, in: placed.space) { return }
+        let unseen = redrawn && state.reusesUnseenRedraw
+        if LoomGPUIMirrorWalk.reusesEmission(clean: clean, redrawn: redrawn, unseenMotion: unseen),
+           state.opacity == state.emittedOpacity ? reuse(state, in: placed.space) || rewrap(state, in: placed.space) : rewrap(state, in: placed.space) { return }
         let start = items.count, native = natives.count
         let unsupported = statistics.unsupported, drawn = statistics.drawn
         let outer = extent, wasSnapped = isSnapped
@@ -835,6 +843,35 @@ final class GPUIMirror {
         guard name.lowercased().contains("out") else { return .none }
         statistics.unsupported += 1
         return .some(.none)
+    }
+
+    private func coveringIndex(of sublayers: [GPUILayerState], in parent: GPUILayerState) -> Int? {
+        guard delay == 0, onlyChild.isEmpty, sublayers.count > 1 else { return nil }
+        let bounds = parent.geometry.bounds
+        var index = sublayers.count
+        while index > 0 {
+            index -= 1
+            if mayCover(sublayers[index], bounds) { return index }
+        }
+        return nil
+    }
+
+    private func mayCover(_ state: GPUILayerState, _ bounds: CGRect) -> Bool {
+        if state.isStale || state.isAnimated {
+            state.read(in: self, delay: delay)
+        } else {
+            guard !state.isHidden, state.opacity == 1, state.filter == nil, state.cornerRadius == 0, state.geometry.transformIsIdentity,
+                  state.layer.mask == nil, Self.frame(of: state).insetBy(dx: -0.01, dy: -0.01).contains(bounds) else { return false }
+            if state.background & 0xFF == 0xFF { return true }
+        }
+        return covers(state, bounds)
+    }
+
+    private func skipsCovered(_ state: GPUILayerState, by cover: CGRect) -> Bool {
+        if state.isStale || state.isAnimated { state.read(in: self, delay: delay) }
+        return LoomGPUIMirrorWalk.covered(frame: LoomRect(Self.frame(of: state)), cover: LoomRect(cover), hidden: state.isHidden,
+                                          animated: state.isAnimated, dirty: state.isDirty, shadowOpacity: state.shadowOpacity,
+                                          masksToBounds: state.masksToBounds)
     }
 
     private func covers(_ state: GPUILayerState, _ bounds: CGRect) -> Bool {
