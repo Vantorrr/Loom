@@ -97,4 +97,55 @@ public extension LoomFont {
     var native: NSFont { self as NSFont }
     func with(_ descriptor: NSFontDescriptor, size: CGFloat) -> LoomFont { NSFont(descriptor: descriptor, size: size).map { $0 as LoomFont } ?? self }
 }
+#else
+import Foundation
+
+public struct LoomFont: Hashable, Sendable {
+    public var size: CGFloat
+    public var weight: LoomFontWeight
+    public var rounded: Bool
+    public var monospacedDigits: Bool
+
+    public init(size: CGFloat, weight: LoomFontWeight = .regular, rounded: Bool = false, monospacedDigits: Bool = false) {
+        self.size = size
+        self.weight = weight
+        self.rounded = rounded
+        self.monospacedDigits = monospacedDigits
+    }
+}
+
+public struct LoomFontWeight: Hashable, Comparable, Sendable {
+    public let rawValue: CGFloat
+
+    public init(rawValue: CGFloat) { self.rawValue = rawValue }
+
+    public static let ultraLight = LoomFontWeight(rawValue: -0.8)
+    public static let thin = LoomFontWeight(rawValue: -0.6)
+    public static let light = LoomFontWeight(rawValue: -0.4)
+    public static let regular = LoomFontWeight(rawValue: 0)
+    public static let medium = LoomFontWeight(rawValue: 0.23)
+    public static let semibold = LoomFontWeight(rawValue: 0.3)
+    public static let bold = LoomFontWeight(rawValue: 0.4)
+    public static let heavy = LoomFontWeight(rawValue: 0.56)
+    public static let black = LoomFontWeight(rawValue: 0.62)
+
+    public static func < (lhs: Self, rhs: Self) -> Bool { lhs.rawValue < rhs.rawValue }
+}
+
+public extension LoomFont {
+    static var systemFontSize: CGFloat { 13 }
+
+    static func systemFont(ofSize size: CGFloat) -> LoomFont { LoomFont(size: size) }
+    static func systemFont(ofSize size: CGFloat, weight: LoomFontWeight) -> LoomFont { LoomFont(size: size, weight: weight) }
+    static func boldSystemFont(ofSize size: CGFloat) -> LoomFont { LoomFont(size: size, weight: .bold) }
+    static func monospacedDigitSystemFont(ofSize size: CGFloat, weight: LoomFontWeight) -> LoomFont {
+        LoomFont(size: size, weight: weight, monospacedDigits: true)
+    }
+
+    var pointSize: CGFloat { size }
+
+    func loomRounded(size: CGFloat) -> LoomFont? {
+        LoomFont(size: size, weight: weight, rounded: true, monospacedDigits: monospacedDigits)
+    }
+}
 #endif
