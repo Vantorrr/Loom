@@ -37,13 +37,15 @@ struct LoomSearch {
                   let query = Operand(code[2]), query.isLoopInvariant(before: Int(item)),
                   case let .apply(fn, 2) = code[3], program.indices.contains(Int(fn)),
                   program[Int(fn)].code == LoomSearch.predicate else { return nil }
+            if case let .local(queryLocal) = code[2], queryLocal >= item { return nil }
             if case .constant = query { return nil }
             self.query = query
             if code.count == 4 {
                 fields = [first]
             } else {
-                guard case .shortCircuit(.or, 9) = code[4], case .local(item) = code[5],
+                guard code.count > 5, case .shortCircuit(.or, 9) = code[4], case .local(item) = code[5],
                       case let .field(second) = code[6], code[7] == code[2], code[8] == code[3] else { return nil }
+                if case let .local(queryLocal) = code[7], queryLocal >= item { return nil }
                 fields = [first, second]
             }
         }

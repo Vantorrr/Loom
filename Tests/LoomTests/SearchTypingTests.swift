@@ -260,4 +260,182 @@ final class SearchTypingTests: XCTestCase {
         XCTAssertEqual(Array(LoomText.lower(.string("ÀÉÎ")).text.utf8), Array("àéî".utf8))
         XCTAssertNil(LoomText.lowerScripts("İstanbul"))
     }
+
+    func custom(_ source: String, items: [Value], query: String = "") throws -> LoomRuntime {
+        let doc = try LoomCompiler.compile(source)
+        let runtime = LoomRuntime(document: doc, initialState: [
+            "items": .list(items),
+            "query": .string(query),
+        ], trust: .app)
+        XCTAssertTrue(runtime.handle("run"))
+        return runtime
+    }
+
+    func item(_ id: Int, t: String = "", title: String = "", text: String = "", author: String = "", unread: Bool = false) -> Value {
+        .record([
+            "id": .int(id),
+            "t": .string(t),
+            "title": .string(title),
+            "text": .string(text),
+            "author": .string(author),
+            "unread": .bool(unread),
+        ])
+    }
+
+    func testNegatedMatchWithEmptyQueryReturnsNoItems() throws {
+        let runtime = try custom("""
+        state query = ""
+        state items = []
+        state found = []
+        func matches(text, q) = q == "" || contains(lower(text), q)
+        on run() {
+            let q = lower(trim(query))
+            found = filter(items, x => !matches(x.t, q))
+        }
+        Text("x")
+        """, items: [item(1, t: "alpha"), item(2, t: "beta")])
+        XCTAssertEqual(ids(runtime, "found"), [])
+        apply(runtime, "al")
+        XCTAssertEqual(ids(runtime, "found"), [2])
+        apply(runtime, "")
+        XCTAssertEqual(ids(runtime, "found"), [])
+    }
+
+    func testMatchAndUnreadKeepsUnreadConstraint() throws {
+        let runtime = try custom("""
+        state query = ""
+        state items = []
+        state found = []
+        func matches(text, q) = q == "" || contains(lower(text), q)
+        on run() {
+            let q = lower(trim(query))
+            found = filter(items, c => matches(c.title, q) && c.unread)
+        }
+        Text("x")
+        """, items: [
+            item(1, title: "Alpha", unread: true),
+            item(2, title: "Alpine", unread: false),
+            item(3, title: "Beta", unread: true),
+        ])
+        XCTAssertEqual(ids(runtime, "found"), [1, 3])
+        apply(runtime, "al")
+        XCTAssertEqual(ids(runtime, "found"), [1])
+        apply(runtime, "alp")
+        XCTAssertEqual(ids(runtime, "found"), [1])
+        apply(runtime, "")
+        XCTAssertEqual(ids(runtime, "found"), [1, 3])
+    }
+
+    func testMatchOrUnreadKeepsUnreadItems() throws {
+        let runtime = try custom("""
+        state query = ""
+        state items = []
+        state found = []
+        func matches(text, q) = q == "" || contains(lower(text), q)
+        on run() {
+            let q = lower(trim(query))
+            found = filter(items, c => matches(c.title, q) || c.unread)
+        }
+        Text("x")
+        """, items: [
+            item(1, title: "Alpha", unread: false),
+            item(2, title: "Beta", unread: true),
+            item(3, title: "Gamma", unread: false),
+        ])
+        apply(runtime, "zz")
+        XCTAssertEqual(ids(runtime, "found"), [2])
+        apply(runtime, "")
+        XCTAssertEqual(ids(runtime, "found"), [1, 2, 3])
+    }
+
+    func testTwoFiltersOverDifferentFieldsKeepSeparateMemos() throws {
+        let runtime = try custom("""
+        state query = ""
+        state items = []
+        state byText = []
+        state byAuthor = []
+        func matches(text, q) = q == "" || contains(lower(text), q)
+        on run() {
+            let q = lower(trim(query))
+            byText = filter(items, c => matches(c.text, q))
+            byAuthor = filter(items, c => matches(c.author, q))
+        }
+        Text("x")
+        """, items: [
+            item(1, text: "alpha", author: "bob"),
+            item(2, text: "zzz", author: "alpha"),
+            item(3, text: "alpine", author: "cara"),
+            item(4, text: "plain", author: "alpine"),
+        ])
+        apply(runtime, "al")
+        XCTAssertEqual(ids(runtime, "byText"), [1, 3])
+        XCTAssertEqual(ids(runtime, "byAuthor"), [2, 4])
+        apply(runtime, "alp")
+        XCTAssertEqual(ids(runtime, "byText"), [1, 3])
+        XCTAssertEqual(ids(runtime, "byAuthor"), [2, 4])
+        apply(runtime, "alph")
+        XCTAssertEqual(ids(runtime, "byText"), [1])
+        XCTAssertEqual(ids(runtime, "byAuthor"), [2])
+    }
+
+    func testItemUsedAsQueryFallsBackToNormalEvaluation() throws {
+        let runtime = try custom("""
+        state query = ""
+        state items = []
+        state found = []
+        func matches(text, q) = q == "" || contains(lower(text), q)
+        on run() {
+            found = filter(items, x => matches(x.t, x))
+        }
+        Text("x")
+        """, items: [item(1, t: "alpha"), item(2, t: "beta")])
+        XCTAssertEqual(ids(runtime, "found"), [])
+        apply(runtime, "al")
+        XCTAssertEqual(ids(runtime, "found"), [])
+    }
+
+    func testTwoRuntimesInParallelKeepIndependentMemos() throws {
+        let chatsA = [chat(1, "Station Hall", "near the bridge"), chat(2, "Cafe", "weekly sync")]
+        let chatsB = [chat(1, "Alpine Desk", "notes"), chat(2, "Harbor", "weekly sync")]
+        let messagesA = [message(1, "the meeting moved"), message(2, "station coffee"), message(3, "plain text")]
+        let messagesB = [message(1, "alpine tea"), message(2, "harbor lights"), message(3, "plain text")]
+        let runtimeA = try runtime(chatsA, messagesA)
+        let runtimeB = try runtime(chatsB, messagesB)
+        let group = DispatchGroup()
+        let queueA = DispatchQueue(label: "search-runtime-a")
+        let queueB = DispatchQueue(label: "search-runtime-b")
+        group.enter()
+        queueA.async {
+            for _ in 0..<8 {
+                for query in ["s", "st", "sta", "station", "st", ""] {
+                    runtimeA.set("query", .string(query))
+                    XCTAssertTrue(runtimeA.handle("run"))
+                }
+            }
+            group.leave()
+        }
+        group.enter()
+        queueB.async {
+            for _ in 0..<8 {
+                for query in ["a", "al", "alp", "alph", "al", ""] {
+                    runtimeB.set("query", .string(query))
+                    XCTAssertTrue(runtimeB.handle("run"))
+                }
+            }
+            group.leave()
+        }
+        XCTAssertEqual(group.wait(timeout: .now() + 10), .success)
+        apply(runtimeA, "station")
+        apply(runtimeB, "alp")
+        XCTAssertEqual(ids(runtimeA, "foundChats"), [1])
+        XCTAssertEqual(ids(runtimeA, "foundMessages"), [2])
+        XCTAssertEqual(ids(runtimeB, "foundChats"), [1])
+        XCTAssertEqual(ids(runtimeB, "foundMessages"), [1])
+        apply(runtimeA, "")
+        apply(runtimeB, "")
+        XCTAssertEqual(ids(runtimeA, "foundChats"), [1, 2])
+        XCTAssertEqual(ids(runtimeA, "foundMessages"), [1, 2, 3])
+        XCTAssertEqual(ids(runtimeB, "foundChats"), [1, 2])
+        XCTAssertEqual(ids(runtimeB, "foundMessages"), [1, 2, 3])
+    }
 }
