@@ -1,4 +1,4 @@
-import AppKit
+import Foundation
 import LoomCore
 
 public final class LoomIconSet {
@@ -12,8 +12,8 @@ public final class LoomIconSet {
     public let identity: Int
     public let table: LoomVectorTable
     public let raster: LoomIconRaster
-    private let lock = NSLock()
-    private var images: [String: LoomImage] = [:]
+    let lock = NSLock()
+    var images: [String: AnyObject] = [:]
 
     public init(table: LoomVectorTable) {
         LoomIconSet.counterLock.lock()
@@ -39,16 +39,6 @@ public final class LoomIconSet {
 
     public func vector(named name: String) -> LoomVector? {
         table.vector(named: name)
-    }
-
-    public func image(named name: String) -> LoomImage? {
-        guard table.contains(name) else { return nil }
-        lock.lock()
-        defer { lock.unlock() }
-        if let hit = images[name] { return hit }
-        guard let vector = table.vector(named: name), let image = LoomImage(vector: vector, raster: raster) else { return nil }
-        images[name] = image
-        return image
     }
 
     public var cachedImages: Int {

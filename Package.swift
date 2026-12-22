@@ -118,7 +118,17 @@ if portableOnly {
     let portableTargets = linuxTargets.union(["LoomPortableSIMD", "LoomSIMD", "LoomGeometry", "LoomCoreAnimation", "LoomGame", "LoomWireBytes", "LoomAudioPayload", "LoomAudioPayloadTests", "LoomModelPayload", "LoomGLTF", "LoomTiledImport", "LoomCore", "LoomCompiler", "LoomBenchScenes"])
     package.targets = package.targets.filter { portableTargets.contains($0.name) }
     package.targets.append(.testTarget(name: "LoomTests", dependencies: ["LoomCoreAnimation", "LoomCore", "LoomCompiler", "LoomGeometry", "LoomGame", "LoomModelPayload", "LoomPortableSIMD", "LoomSIMD"]))
+    #if os(Linux)
+    package.targets.append(.target(name: "LoomUI", dependencies: ["LoomCore", "LoomGeometry", "LoomCoreAnimation"], path: "Sources/LoomUI", sources: [
+        "IconRaster.swift", "IconRasterLinux.swift", "IconSet.swift", "LinearGray.swift", "LinearProgress.swift",
+        "Theme.swift", "ThemeLinux.swift", "ThemeImages.swift", "ThemeReader.swift",
+    ]))
+    package.targets.append(.testTarget(name: "LoomUITests", dependencies: ["LoomCore", "LoomCompiler", "LoomUI"], path: "Tests/LoomUITests", sources: ["PortableIconThemeTests.swift"]))
+    #endif
     package.products = package.products.filter { portableTargets.contains($0.name) }
+    #if os(Linux)
+    package.products.append(.library(name: "LoomUI", targets: ["LoomUI"]))
+    #endif
     #if os(Linux)
     package.targets.first { $0.name == "LoomAssetCore" }?.dependencies.append("LoomZlib")
     package.targets.first { $0.name == "LoomTiledImport" }?.dependencies.append("LoomZlib")

@@ -97,4 +97,100 @@ public extension LoomFont {
     var native: NSFont { self as NSFont }
     func with(_ descriptor: NSFontDescriptor, size: CGFloat) -> LoomFont { NSFont(descriptor: descriptor, size: size).map { $0 as LoomFont } ?? self }
 }
+#else
+import Foundation
+import LoomGeometry
+
+public struct LoomFontWeight: Hashable, Comparable {
+    public let rawValue: CGFloat
+
+    public init(rawValue: CGFloat) { self.rawValue = rawValue }
+
+    public static let ultraLight = LoomFontWeight(rawValue: -0.8)
+    public static let thin = LoomFontWeight(rawValue: -0.6)
+    public static let light = LoomFontWeight(rawValue: -0.4)
+    public static let regular = LoomFontWeight(rawValue: 0)
+    public static let medium = LoomFontWeight(rawValue: 0.23)
+    public static let semibold = LoomFontWeight(rawValue: 0.3)
+    public static let bold = LoomFontWeight(rawValue: 0.4)
+    public static let heavy = LoomFontWeight(rawValue: 0.56)
+    public static let black = LoomFontWeight(rawValue: 0.62)
+
+    public static func < (lhs: Self, rhs: Self) -> Bool { lhs.rawValue < rhs.rawValue }
+}
+
+public final class LoomFont: Hashable {
+    public let pointSize: CGFloat
+    public let weight: LoomFontWeight
+    public let italic: Bool
+    public let monospaced: Bool
+    public let digits: Bool
+    public let fontName: String
+    public let features: String?
+
+    public init(pointSize: CGFloat, weight: LoomFontWeight = .regular, italic: Bool = false, monospaced: Bool = false, digits: Bool = false, fontName: String = "system", features: String? = nil) {
+        self.pointSize = pointSize
+        self.weight = weight
+        self.italic = italic
+        self.monospaced = monospaced
+        self.digits = digits
+        self.fontName = fontName
+        self.features = features
+    }
+
+    public static var systemFontSize: CGFloat { 13 }
+
+    public static func systemFont(ofSize size: CGFloat) -> LoomFont { LoomFont(pointSize: size) }
+    public static func systemFont(ofSize size: CGFloat, weight: LoomFontWeight) -> LoomFont { LoomFont(pointSize: size, weight: weight) }
+    public static func boldSystemFont(ofSize size: CGFloat) -> LoomFont { LoomFont(pointSize: size, weight: .bold) }
+    public static func monospacedDigitSystemFont(ofSize size: CGFloat, weight: LoomFontWeight) -> LoomFont {
+        LoomFont(pointSize: size, weight: weight, digits: true)
+    }
+    public static func monospacedSystemFont(ofSize size: CGFloat, weight: LoomFontWeight) -> LoomFont {
+        LoomFont(pointSize: size, weight: weight, monospaced: true)
+    }
+    public static func named(_ name: String, size: CGFloat) -> LoomFont? { LoomFont(pointSize: size, fontName: name) }
+    public static func loomMonospaced(ofSize size: CGFloat, weight: LoomFontWeight) -> LoomFont {
+        LoomFont(pointSize: size, weight: weight, monospaced: true, fontName: weight >= .semibold ? "Menlo-Bold" : "Menlo-Regular")
+    }
+
+    public var familyName: String? { fontName }
+    public var isBold: Bool { weight >= .semibold }
+    public var isItalic: Bool { italic }
+    public var isMonospaced: Bool { monospaced }
+
+    public func italicized() -> LoomFont {
+        LoomFont(pointSize: pointSize, weight: weight, italic: true, monospaced: monospaced, digits: digits, fontName: fontName, features: features)
+    }
+
+    public func designed(_ design: String, size: CGFloat) -> LoomFont {
+        LoomFont(pointSize: size, weight: weight, italic: italic, monospaced: design == "monospaced" || monospaced, digits: digits, fontName: design, features: features)
+    }
+
+    public func featured(_ features: String, size: CGFloat) -> LoomFont {
+        LoomFont(pointSize: size, weight: weight, italic: italic, monospaced: monospaced, digits: digits || features.contains("tnum"), fontName: fontName, features: features)
+    }
+
+    public func resized(_ size: CGFloat) -> LoomFont {
+        LoomFont(pointSize: size, weight: weight, italic: italic, monospaced: monospaced, digits: digits, fontName: fontName, features: features)
+    }
+
+    public func loomRounded(size: CGFloat) -> LoomFont? {
+        LoomFont(pointSize: size, weight: .semibold, fontName: "rounded")
+    }
+
+    public static func == (lhs: LoomFont, rhs: LoomFont) -> Bool {
+        lhs.pointSize == rhs.pointSize && lhs.weight == rhs.weight && lhs.italic == rhs.italic && lhs.monospaced == rhs.monospaced && lhs.digits == rhs.digits && lhs.fontName == rhs.fontName && lhs.features == rhs.features
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(pointSize)
+        hasher.combine(weight)
+        hasher.combine(italic)
+        hasher.combine(monospaced)
+        hasher.combine(digits)
+        hasher.combine(fontName)
+        hasher.combine(features)
+    }
+}
 #endif
