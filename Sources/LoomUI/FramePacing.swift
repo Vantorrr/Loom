@@ -1,4 +1,4 @@
-import AppKit
+import Foundation
 import LoomCoreAnimation
 
 public enum LoomFrameRateMode: Equatable {
@@ -27,10 +27,10 @@ public enum LoomFrameRateMode: Equatable {
 }
 
 public struct LoomFrameSample {
-    public let timestamp: CFTimeInterval
-    public let target: CFTimeInterval
-    public let start: CFTimeInterval
-    public let end: CFTimeInterval
+    public let timestamp: Double
+    public let target: Double
+    public let start: Double
+    public let end: Double
     public let nativeRate: Double
     public let divisor: Int
     public var reason = "none"
@@ -56,21 +56,22 @@ enum LoomFramePacing {
 
     private(set) static var generation = 0
     static var probe: ((LoomFrameSample) -> Void)?
-    private static var observers: [NSObjectProtocol] = []
+    static var observeSystemHook: (() -> Void)?
+    static var readSystemHook: (() -> Void)?
 
     static func observeSystem() {
-        guard observers.isEmpty else { return }
-        let center = NotificationCenter.default
-        observers.append(center.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: .main) { _ in readSystem() })
-        if #available(macOS 12.0, *) {
-            observers.append(center.addObserver(forName: Notification.Name.NSProcessInfoPowerStateDidChange, object: nil, queue: .main) { _ in readSystem() })
-        }
-        readSystem()
+        observeSystemHook?()
     }
 
     static func readSystem() {
-        let info = ProcessInfo.processInfo
-        let hot = info.thermalState == .serious || info.thermalState == .critical
-        systemCapped = hot || info.loomLowPowerMode
+        readSystemHook?()
+    }
+
+    static func capped(thermalSeriousOrCritical: Bool, lowPower: Bool) -> Bool {
+        thermalSeriousOrCritical || lowPower
+    }
+
+    static func bumpGeneration() {
+        generation &+= 1
     }
 }
