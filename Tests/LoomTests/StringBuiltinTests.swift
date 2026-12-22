@@ -185,7 +185,13 @@ final class StringBuiltinTests: XCTestCase {
         }
     }
 
-    func testTrimMatchesFoundation() {
+    func testTrimMatchesCharacterWhitespace() {
+        func expectedTrim(_ text: String) -> String {
+            var slice = text[...]
+            while slice.first?.isWhitespace == true { slice = slice.dropFirst() }
+            while slice.last?.isWhitespace == true { slice = slice.dropLast() }
+            return String(slice)
+        }
         var texts = Self.corpus + Self.randomTexts()
         for byte in 0..<128 {
             let c = String(UnicodeScalar(UInt8(byte)))
@@ -198,8 +204,10 @@ final class StringBuiltinTests: XCTestCase {
             texts += around
         }
         for text in texts {
-            assertSame(call(.trim, .string(text)), VM.string(text.trimmingCharacters(in: .whitespacesAndNewlines)), "trim \(text.debugDescription)")
+            assertSame(call(.trim, .string(text)), VM.string(expectedTrim(text)), "trim \(text.debugDescription)")
         }
+        assertSame(call(.trim, .string("\u{200B}x\u{200B}")), .string("\u{200B}x\u{200B}"), "zero-width space")
+        assertSame(call(.trim, .string(" \u{301}x \u{301}")), .string("x"), "whitespace clusters")
         assertSame(call(.trim, .int(7)), .string("7"), "int")
     }
 
@@ -293,6 +301,23 @@ final class StringBuiltinTests: XCTestCase {
         XCTAssertEqual(kernel.deopts, 0)
     }
 
+    func testLowercaseScanContinuesPastUnchangedScripts() {
+        guard #available(macOS 26, *) else { return }
+        let prefix = "meeting привет عندما 日本語 テスト 👍🏽"
+        XCTAssertTrue(LoomText.keepsLowerScripts(prefix))
+        for code in 0x80...0xFF {
+            let text = prefix + String(Unicode.Scalar(UInt8(code)))
+            let lowered = text.lowercased()
+            XCTAssertEqual(LoomText.keepsLowerScripts(text), text.utf8.elementsEqual(lowered.utf8), text)
+            assertSame(call(.lower, .string(text)), VM.string(lowered), text)
+        }
+        for suffix in ["A", "Я", "Ё", "İ", "Σ", "É", "ẞ"] {
+            let text = prefix + suffix
+            XCTAssertFalse(LoomText.keepsLowerScripts(text))
+            assertSame(call(.lower, .string(text)), VM.string(text.lowercased()), text)
+        }
+    }
+
     func testScriptLoweringMatchesTheStandardLibraryForEveryScalar() {
         for value in 0 ... 0x10FFFF {
             guard let scalar = Unicode.Scalar(value) else { continue }
@@ -336,5 +361,14 @@ final class StringBuiltinTests: XCTestCase {
         XCTAssertEqual(detectedTextLinks(in: "@alice #tag", mentions: false, hashtags: true).map(\.text), ["#tag"])
         XCTAssertEqual(detectedTextLinks(in: "@alice #tag", mentions: true, hashtags: false).map(\.text), ["@alice"])
         XCTAssertEqual(detectedTextLinks(in: "#tag /cmd", mentions: true, hashtags: false, commands: true).map(\.text), ["/cmd"])
+    }
+
+    func testEmailValidationMatchesTheWholeAddress() {
+        for valid in ["mail@example.com", "First.Last+tag@sub.example-domain.com", "A-Z0-9._%+-@example.io"] {
+            XCTAssertTrue(LoomText.isValidEmail(valid), valid)
+        }
+        for invalid in ["", "example.com", "mail@", "@example.com", "x mail@example.com", "mail@example.com x", "mail@example.com,", "mail@example.com\n"] {
+            XCTAssertFalse(LoomText.isValidEmail(invalid), invalid)
+        }
     }
 }
