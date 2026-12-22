@@ -309,6 +309,7 @@ final class TextBox {
     var wrapped = false
     var truncated = false
     var truncationSource: CTLine?
+    var attributedSource: NSAttributedString?
     var rasterized = false
     weak var liveLayer: TextLayer?
     #if (DEBUG || LOOM_BENCH) && os(macOS)
@@ -450,6 +451,10 @@ final class TextBox {
     }
 
     private func computeServingLimit() -> CGFloat {
+        if let source = attributedSource, lines.count > 1, !truncated, quotes.isEmpty,
+           key.firstLineIndent == 0, key.truncation != TextKey.balance {
+            return attributedServingLimit(source)
+        }
         var limit = CGFloat.greatestFiniteMagnitude
         let totalLength = string.length
         for i in 0 ..< lines.count - 1 {
@@ -481,6 +486,39 @@ final class TextBox {
             let lineFull = CGFloat(CTLineGetTypographicBounds(lines[i], nil, nil, nil))
             let needed = floor(lineFull + (x1 - x0) - 2)
             if needed < limit { limit = needed }
+        }
+        return limit
+    }
+
+    private func attributedServingLimit(_ source: NSAttributedString) -> CGFloat {
+        let length = source.length
+        guard length > 0, string.length == length, width.isFinite, width < .greatestFiniteMagnitude else { return width }
+        let breaker = LoomTypesetter.Breaker(CTTypesetterCreateWithAttributedString(source), length: length)
+        var limit = CGFloat.greatestFiniteMagnitude
+        let lineLimit = key.lineLimit > 0 ? key.lineLimit : Int.max
+        for i in 0 ..< lines.count - 1 {
+            if i + 1 >= lineLimit { return width }
+            let range = CTLineGetStringRange(lines[i])
+            guard range.location >= 0, range.length > 0, range.location + range.length <= length else { return width }
+            let start = range.location
+            let count = range.length
+            guard breaker.count(at: start, width: width) == count else { return width }
+            if breaker.count(at: start, width: .greatestFiniteMagnitude) == count { continue }
+            var low = width
+            var high = width + 1
+            while high < 1_000_000_000 {
+                if breaker.count(at: start, width: high) != count { break }
+                low = high
+                let next = high * 2
+                if next <= high { break }
+                high = next
+            }
+            if breaker.count(at: start, width: high) == count { continue }
+            while high - low > 1 {
+                let mid = floor((low + high) / 2)
+                if breaker.count(at: start, width: mid) == count { low = mid } else { high = mid }
+            }
+            if high < limit { limit = high }
         }
         return limit
     }
@@ -2062,6 +2100,13 @@ public final class TextSystem: TextMeasurer {
         return boxCache.entries[Int(i)].boxes.first { $0.width == .greatestFiniteMagnitude && $0.paletteIdentity == palette }
     }
 
+    private func localWrappedBox(_ key: TextKey, palette: Int) -> TextBox? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let i = boxCache.find(key) else { return nil }
+        return boxCache.entries[Int(i)].boxes.last { $0.width < .greatestFiniteMagnitude && $0.paletteIdentity == palette && !$0.lines.isEmpty }
+    }
+
     private struct TypesetterCache {
         struct Entry {
             let label: LoomCoreTextBackend.Label
@@ -2201,7 +2246,7 @@ public final class TextSystem: TextMeasurer {
             return floor(before + lineHeight - spacing * 2) + (k > 0 ? spacing : 0) + lift
         }
         let firstLineIndent = min(k.firstLineIndent, max(0, width - 1))
-        let exceedsWidth = natural.map { !$0.wrapped && k.firstLineIndent == 0 && k.spans.isNull && k.markdown.isEmpty && $0.size.width > ceil(width) } ?? false
+        let exceedsWidth = natural.map { !$0.wrapped && k.firstLineIndent == 0 && $0.size.width > ceil(width) } ?? false
         let limit = k.lineLimit > 0 ? k.lineLimit : (k.truncates ? 1 : Int.max)
         var borrowed: TypesetterCache.Entry?
         let cacheable = !k.secret && string.length <= 1_024
@@ -2259,6 +2304,7 @@ public final class TextSystem: TextMeasurer {
                 box.paletteIdentity = theme.identity
                 box.string = string.string as NSString
                 box.lineHeight = lineHeight
+                box.attributedSource = string.bridged
                 box.noteColors(string, theme)
                 return box
             }
@@ -2292,6 +2338,8 @@ public final class TextSystem: TextMeasurer {
         }
         let tail = start > 0 ? string.tailTypesetter(at: start) : nil
         let breaker = LoomTypesetter.Breaker(tail ?? sharedTypesetter(), length: length)
+        let prior = start == 0 && tail == nil && firstLineIndent == 0 && quoteRanges.isEmpty && k.truncation != TextKey.balance
+            ? localWrappedBox(k, palette: theme.identity) : nil
         let breakWidth = k.truncation == TextKey.balance && limit == Int.max ? TextSystem.balancedWidth(breaker, width: width) : width
         var quoteBoxes: [TextQuote] = []
         if !quoteRanges.isEmpty {
@@ -2341,6 +2389,14 @@ public final class TextSystem: TextMeasurer {
                     line = LoomTypesetter.paragraphEndLine(string.bridged, from: start, maxWidth: lineWidth, truncation: mode, token: token)
                         ?? LoomTypesetter.truncate(rest, maxWidth: lineWidth, truncation: mode, token: token, unfitted: { _ in breaker.line(at: start, count: count) }).line
                     truncated = true
+                } else if let prior, lines.count < prior.lines.count, !prior.truncated || lines.count + 1 < prior.lines.count {
+                    let kept = prior.lines[lines.count]
+                    let range = CTLineGetStringRange(kept)
+                    if range.location == start, range.length == count {
+                        line = kept
+                    } else {
+                        line = breaker.line(at: start, count: count)
+                    }
                 } else {
                     line = breaker.line(at: start, count: count)
                 }
@@ -2379,6 +2435,7 @@ public final class TextSystem: TextMeasurer {
         box.paletteIdentity = theme.identity
         box.string = string.string as NSString
         box.lineHeight = lineHeight
+        box.attributedSource = string.bridged
         box.wrapped = true
         box.truncated = truncated
         box.noteColors(string, theme)
@@ -2756,6 +2813,7 @@ extension TextBox {
         copy.wrapped = wrapped
         copy.truncated = truncated
         copy.truncationSource = truncationSource
+        copy.attributedSource = attributedSource
         return copy
     }
 
