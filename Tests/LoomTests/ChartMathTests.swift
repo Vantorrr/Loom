@@ -13,6 +13,14 @@ final class ChartMathTests: XCTestCase {
         XCTAssertEqual(ChartMath.formatScaleNumber(0.006), "0.01")
     }
 
+    func testScaleLabelsMoveToTheNextUnitWhenRoundingReachesAThousand() {
+        XCTAssertEqual(ChartMath.formatScaleNumber(999.96), "1K")
+        XCTAssertEqual(ChartMath.formatScaleNumber(999_960), "1M")
+        XCTAssertEqual(ChartMath.formatScaleNumber(-999_960), "-1M")
+        XCTAssertEqual(ChartMath.formatScaleNumber(999_960_000), "1B")
+        XCTAssertEqual(ChartMath.formatScaleNumber(999_900), "999.9K")
+    }
+
     private final class FixedMeasurer: TextMeasurer {
         func measureText(_ element: Element, maxWidth: CGFloat) -> CGSize { CGSize(width: 40, height: 16) }
         func imageSize(_ element: Element) -> CGSize { CGSize(width: 16, height: 16) }
@@ -265,6 +273,37 @@ final class ChartMathTests: XCTestCase {
         let solo = ChartMath.alignedVerticalScales(left: left, right: right, leftVisible: true, rightVisible: false)
         XCTAssertEqual(solo.left, left)
         XCTAssertTrue(ChartMath.verticalTicks(scale: solo.right, displayedRange: solo.right.range).isEmpty)
+    }
+
+    func testNarrowRangesKeepAbbreviatedTicksDistinct() {
+        let sep = Locale.current.decimalSeparator ?? "."
+        let million = ChartMath.verticalScale(range: 1_000_000...1_001_000, plotHeight: 350)
+        XCTAssertEqual(ChartMath.verticalTicks(scale: million, displayedRange: million.range).map(\.label),
+                       ["1M", "1\(sep)0002M", "1\(sep)0004M", "1\(sep)0006M", "1\(sep)0008M"])
+        let quarters = ChartMath.verticalScale(range: 1_000_000...1_001_000, plotHeight: 300)
+        XCTAssertEqual(ChartMath.verticalTicks(scale: quarters, displayedRange: quarters.range).map(\.label),
+                       ["1M", "1\(sep)00025M", "1\(sep)0005M", "1\(sep)00075M"])
+        let crossover = ChartMath.verticalScale(range: 999_998...1_000_002, plotHeight: 171)
+        XCTAssertEqual(ChartMath.verticalTicks(scale: crossover, displayedRange: crossover.range).map(\.label),
+                       ["999\(sep)998K", "999\(sep)999K", "1M", "1\(sep)000001M"])
+        let thousands = ChartMath.verticalScale(range: -10_010 ... -10_000, plotHeight: 350)
+        XCTAssertEqual(ChartMath.verticalTicks(scale: thousands, displayedRange: thousands.range).map(\.label),
+                       ["-10\(sep)01K", "-10\(sep)008K", "-10\(sep)006K", "-10\(sep)004K", "-10\(sep)002K"])
+    }
+
+    func testAlreadyDistinctAbbreviatedTicksKeepTheirPrecision() {
+        let scale = ChartMath.verticalScale(range: 123_450_000...123_570_000, plotHeight: 350)
+        let ticks = ChartMath.verticalTicks(scale: scale, displayedRange: scale.range)
+        XCTAssertEqual(ticks.map(\.value), [123_450_000, 123_475_000, 123_500_000, 123_525_000, 123_550_000])
+        XCTAssertEqual(Set(ticks.map(\.label)).count, ticks.count)
+        XCTAssertEqual(ticks.map { $0.label.count }.max(), "123.45M".count)
+    }
+
+    func testNegativeTickLabelsAreShortened() {
+        let thousands = ChartMath.verticalScale(range: -25_000...0, plotHeight: 175)
+        XCTAssertEqual(ChartMath.verticalTicks(scale: thousands, displayedRange: thousands.range).map(\.label), ["-30K", "-20K", "-10K"])
+        let millions = ChartMath.verticalScale(range: -2_500_000...0, plotHeight: 175)
+        XCTAssertEqual(ChartMath.verticalTicks(scale: millions, displayedRange: millions.range).map(\.label), ["-3M", "-2M", "-1M"])
     }
 
     func testPercentAndCurrencyTickLabels() {

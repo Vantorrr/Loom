@@ -212,7 +212,7 @@ public final class P2World {
     var shapes = P2Buffer<P2ShapeData>(capacity: 64)
     var freeShapes = P2Buffer<Int32>(capacity: 16)
     private var polygons: [P2Poly] = []
-    private var geometryRows = 0
+    private(set) var geometryRows = 0
     var contacts = P2Buffer<P2Contact>(capacity: 256)
     var pairs = P2PairMap(capacity: 256)
     var staticTree = P2Tree()
@@ -412,6 +412,7 @@ public final class P2World {
         while s != -1 {
             let next = shapes[s].next
             if shapes[s].tree == 0 { staticTree.remove(shapes[s].proxy) } else { dynamicTree.remove(shapes[s].proxy) }
+            geometryRows -= Int(shapes[s].count)
             shapes[s].flags &= ShapeFlags.moved
             freeShapes.append(s)
             s = next
@@ -590,8 +591,18 @@ public final class P2World {
         shapes[id].fat = shapeAABB(id, xf).inflated(margin)
         shapes[id].proxy = data.tree == 0 ? staticTree.insert(shapes[id].fat, data: id) : dynamicTree.insert(shapes[id].fat, data: id)
         markMoved(id)
+        if sims[body].type == .static || d.sensor { wakeOverlaps(of: id) }
         if sims[body].type != .static { updateMass(body) }
         return id
+    }
+
+    private func wakeOverlaps(of shape: Int32) {
+        let box = shapeAABB(shape, sims[shapes[shape].body].transform)
+        dynamicTree.visit(box, stack: &broadPhase[0].stack) { id in
+            let other = shapes[id]
+            guard shouldCollide(shape, id), box.overlaps(shapeAABB(id, sims[other.body].transform)) else { return }
+            wake(other.body)
+        }
     }
 
     @inline(__always) func isLiveShape(_ shape: Int32) -> Bool {
@@ -1154,7 +1165,9 @@ public final class P2World {
                 sm[i].torque = 0
                 let v = state.v, w = state.w
                 let maxExtent = sm[i].maxExtent
-                if state.flags & BodyFlags.sleepEnabled == 0 || lengthSquared(v) > threshold * threshold || w * w * maxExtent * maxExtent > threshold * threshold {
+                let travels = state.flags & BodyFlags.kinematic != 0
+                    && ((v != .zero && sm[i].c != sm[i].c0) || (w != 0 && sm[i].q != normalize(sm[i].q0)))
+                if travels || state.flags & BodyFlags.sleepEnabled == 0 || lengthSquared(v) > threshold * threshold || w * w * maxExtent * maxExtent > threshold * threshold {
                     sm[i].sleepTime = 0
                 } else {
                     sm[i].sleepTime += dt
@@ -1238,7 +1251,7 @@ public final class P2World {
             let oxf = sims[ob].transform
             var s = s0.firstShape
             while s != -1 {
-                if shapes[s].flags & ShapeFlags.sensor == 0 && shapes[s].category & shapes[other].mask != 0 && shapes[other].category & shapes[s].mask != 0 {
+                if shapes[s].flags & ShapeFlags.sensor == 0 && shouldCollide(s, other) {
                     if shapes[other].flags & ShapeFlags.oneWay != 0,
                        xf2.p.y < xf1.p.y || shapeAABB(s, xf1).upper.y > shapeAABB(other, oxf).lower.y + 2 * p2LinearSlop {
                         s = shapes[s].next
@@ -1426,6 +1439,18 @@ public final class P2World {
         let d = b - a
         let v = polygons[Int(s)].v, nrm = polygons[Int(s)].n
         let r = sh.radius
+        if sh.count > 1 && r > 0 {
+            let c = Int(sh.count)
+            var inside = c > 2
+            for i in 0..<c {
+                let edge = v[(i + 1) % c] - v[i]
+                let toStart = a - v[i]
+                if dot(nrm[i], toStart) > 0 { inside = false }
+                let offset = toStart - max(0, min(1, dot(toStart, edge) / dot(edge, edge))) * edge
+                if dot(offset, offset) < r * r { return nil }
+            }
+            if inside { return nil }
+        }
         var bestT = maxF
         var bestN = V2.zero
         var hit = false

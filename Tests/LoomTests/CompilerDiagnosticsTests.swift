@@ -12,6 +12,15 @@ final class CompilerDiagnosticsTests: XCTestCase {
         }
     }
 
+    func testDuplicateAssetAndShaderDeclarationsAreReportedAtTheDeclaration() {
+        for declaration in ["voxels a(1)", "pixels a(1)", "shader a \"\"\"\nx\n\"\"\""] {
+            let second = declaration.components(separatedBy: "\n").count + 1
+            let error = compileError(declaration + "\n" + declaration + "\nText(\"x\")")
+            XCTAssertEqual(error?.line, second, "\(declaration): \(error?.message ?? "")")
+            XCTAssertEqual(error?.column, 8, declaration)
+        }
+    }
+
     func testSyntaxErrorInActionFuncBodyIsReportedWhereItIs() {
         let error = compileError("""
         state n = 0
@@ -430,6 +439,25 @@ final class CompilerDiagnosticsTests: XCTestCase {
         XCTAssertEqual(compileError("VStack { Text(\"a\") } { Text(\"b\") }")?.message, "VStack takes one { … } block")
     }
 
+    func testAQuotedStringWithAnUnknownEscapeIsAWarning() throws {
+        var found: [CompileError] = []
+        let source = """
+        Text("a\\rb")
+        Text("tab\\t line\\n")
+        Text("quote \\" slash \\\\ dot \\.")
+        Text("interpolated \\(1 + 1)")
+        Text("nested \\(replace("a", "\\r", "b"))")
+        """
+        let plain = try LoomCompiler.compile(source).encoded()
+        let linted = try LoomCompiler.compile(source, warnings: { found.append($0) }).encoded()
+        XCTAssertEqual(plain, linted)
+        XCTAssertEqual(found.map(\.line), [1, 5])
+        XCTAssertEqual(found.first?.message, "\\r is not a string escape: the backslash is dropped and the text keeps \"r\". For a regular expression write \\\\r; for a character by its code use fromCodepoints([114])")
+        XCTAssertEqual(found.last?.message, found.first?.message)
+        XCTAssertEqual(found.last?.column, 30)
+        XCTAssertFalse(found.contains(where: \.strict))
+    }
+
     func testATextTransitionOutsideATextIsAWarning() throws {
         var found: [CompileError] = []
         let source = """
@@ -471,6 +499,22 @@ final class CompilerDiagnosticsTests: XCTestCase {
         XCTAssertEqual(found.first?.message, "Button(\"title\") draws its title in .accent on a .accent fill, so the title is invisible. A title-form Button is filled with .accent by default; a plain text button is .background(.clear).color(.accent).")
         XCTAssertEqual(found.last?.message, "Button(\"title\") draws its title in .red on a .red fill, so the title is invisible.")
         XCTAssertFalse(found.contains(where: \.strict))
+    }
+
+    func testTitledButtonInkUsesTheLastForegroundAndBackgroundAliases() throws {
+        let source = """
+        VStack {
+            Button("Hidden title") {}.foreground(.accent)
+            Button("Hidden fill") {}.fill(.accentText)
+            Button("Visible title") {}.color(.accent).foreground(.accentText)
+            Button("Visible fill") {}.foreground(.accent).background(.accent).fill(.clear)
+            Button("Hidden again") {}.foreground(.accentText).color(.accent)
+        }
+        """
+        var found: [CompileError] = []
+        let document = try LoomCompiler.compile(source, warnings: { found.append($0) })
+        XCTAssertEqual(found.map(\.line), [2, 3, 6])
+        XCTAssertEqual(document.encoded(), try LoomCompiler.compile(source).encoded())
     }
 
     func testModifierWarningOrderAndOutputWithAndWithoutSourceMaps() throws {
@@ -598,5 +642,19 @@ final class CompilerDiagnosticsTests: XCTestCase {
         XCTAssertEqual(location("let title =\n  missingName", "Text(title)"), "/modules/n.loom:2")
         XCTAssertEqual(location("component Head(title) { Text(title) }", "Head(title: missingName)"), "screen:2")
         XCTAssertEqual(location("component Card { VStack { content } }", "Card {\n  Text(missingName)\n}"), "screen:3")
+        XCTAssertEqual(location("func label(x) =\n  max(missingName, x)", "func local(x) = label(x)\nText(str(local(1)))"), "/modules/n.loom:2")
+        XCTAssertEqual(location("let title =\n  missingName", "func local(x) = [x, title]\nText(str(local(1)))"), "/modules/n.loom:2")
+        XCTAssertEqual(location("func call(f: fn, x: number) =\n  f(x) + missingName", "Text(str(call(y => y, 1)))"), "/modules/n.loom:2")
+        XCTAssertEqual(location("component Head(item) { Text(item.name) }", "Head(item: [\"name\": missingName])"), "screen:2")
+        XCTAssertEqual(location("component Head(items) { Text(items[0]) }", "Head(items: [missingName])"), "screen:2")
+    }
+
+    func testLongChainsOfPureReturnsAreRefused() {
+        let chain = (0..<20_000).map { "  if x == \($0) { return \($0) }\n" }.joined()
+        XCTAssertThrowsError(try LoomCompiler.compile("func f(x) {\n" + chain + "  return 0\n}\nText(str(f(1)))")) { error in
+            XCTAssertEqual((error as? CompileError)?.message, "more than 1024 chained returns in one function")
+        }
+        let short = (0..<200).map { "  if x == \($0) { return \($0) }\n" }.joined()
+        XCTAssertNoThrow(try LoomCompiler.compile("func f(x) {\n" + short + "  return 0\n}\nText(str(f(1)))"))
     }
 }

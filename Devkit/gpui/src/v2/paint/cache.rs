@@ -6,7 +6,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 /// app produced, so collision attacks do not apply, and SipHash dominated
 /// frames whose keys span whole subtrees.
 #[derive(Default)]
-pub(super) struct Fast(u64);
+pub(in crate::v2) struct Fast(u64);
 
 impl Hasher for Fast {
     fn write(&mut self, bytes: &[u8]) {
@@ -31,7 +31,7 @@ impl Hasher for Fast {
     }
 }
 
-type Map<K, V> = HashMap<K, V, BuildHasherDefault<Fast>>;
+pub(in crate::v2) type Map<K, V> = HashMap<K, V, BuildHasherDefault<Fast>>;
 
 struct FrameUse {
     used: bool,
@@ -70,13 +70,16 @@ pub(super) struct Layer {
     usage: FrameUse,
 }
 
-pub(super) const PAGE: u32 = 2048;
-const SHORT_PAGE_HEIGHT: u32 = 256;
-pub(super) const GUTTER: u32 = 2;
+pub(super) const PAGE: u32 = crate::budget::PAGE;
+const SHORT_PAGE_HEIGHT: u32 = crate::budget::SHORT_PAGE_HEIGHT;
+const MEDIUM_PAGE_HEIGHT: u32 = crate::budget::MEDIUM_PAGE_HEIGHT;
+pub(super) const GUTTER: u32 = crate::budget::GUTTER;
 
 pub(super) struct Page {
     pub level: u32,
     pub height: u32,
+    needed: u32,
+    owner: Option<usize>,
     pub texture: GpuTexture,
     owns_texture: bool,
     pub scene: Scene,
@@ -99,6 +102,7 @@ impl Page {
         let at = (self.x + GUTTER, self.y + GUTTER);
         self.x += w;
         self.shelf = self.shelf.max(h);
+        self.needed = self.needed.max(self.y + self.shelf);
         Some(at)
     }
 }
@@ -112,7 +116,9 @@ pub(in crate::v2) struct Cache {
     layers: Map<Vec<u8>, Layer>,
     layer_bytes: usize,
     pool: Map<(u32, u32), Vec<(GpuTexture, u64)>>,
+    large_sizes: Map<(u32, u32), (u64, u64)>,
     pool_bytes: usize,
+    scratch_needed: u32,
     // Uncached targets drawn this frame return to the pool when it ends.
     transient: Vec<Layer>,
     #[cfg(has_effects)]
@@ -125,6 +131,7 @@ pub(in crate::v2) struct Cache {
     raster_budget: usize,
     /// Offscreen renders since creation, for tests.
     pub(in crate::v2) rasters: usize,
+    pub(in crate::v2) blurs: usize,
     tiles: Map<Vec<u8>, (Rc<Texture>, FrameUse)>,
     // Built paths by their commands, style, transform and clip. Entries own
     // their commands, so the address in a key cannot be reused while cached.
@@ -142,6 +149,7 @@ const MAX_GRADIENT_PIXELS: usize = 256 * 256;
 const LAYER_BUDGET: usize = 256 * 1024 * 1024;
 const POOL_BUDGET: usize = 128 * 1024 * 1024;
 const POOL_IDLE_FRAMES: u64 = 2;
+const SPARE_SCENE_LIMIT: usize = 8;
 
 fn texture_bytes((w, h): (u32, u32)) -> usize {
     w as usize * h as usize * 4
@@ -188,6 +196,27 @@ impl Cache {
         self.frame += 1;
         self.raster_budget = RASTER_BUDGET;
         self.gradient_damage.clear();
+        self.drop_unused_scratch_pages();
+    }
+
+    fn drop_unused_scratch_pages(&mut self) {
+        let keep = self.scratch_needed;
+        if keep == 0 {
+            return;
+        }
+        let mut freed = 0usize;
+        self.pool.retain(|size, textures| {
+            if size.0 == PAGE
+                && size.1 > keep
+                && matches!(size.1, SHORT_PAGE_HEIGHT | MEDIUM_PAGE_HEIGHT | PAGE)
+            {
+                freed += textures.len() * texture_bytes(*size);
+                false
+            } else {
+                true
+            }
+        });
+        self.pool_bytes = self.pool_bytes.saturating_sub(freed);
     }
 
     pub(super) fn project_gradient_damage(&mut self, start: usize, bounds: [f32; 4]) {
@@ -228,18 +257,34 @@ impl Cache {
         let frame = self.frame;
         self.fresh.retain(|_, (_, last)| *last == frame);
         self.layer_seen.retain(|_, (_, last)| *last == frame);
+        self.large_sizes
+            .retain(|_, (_, last)| frame.saturating_sub(*last) <= POOL_IDLE_FRAMES + 1);
+        let mut scratch_needed = 0u32;
         for mut page in std::mem::take(&mut self.pages) {
             page.scene.clear();
             self.spare_scenes.push(page.scene);
             if page.owns_texture {
+                let fit = crate::budget::scratch_page_height(page.needed);
+                scratch_needed = scratch_needed.max(fit);
+                if page.height > fit {
+                    continue;
+                }
                 self.give((PAGE, page.height), page.texture);
+            } else {
+                scratch_needed = scratch_needed.max(crate::budget::scratch_page_height(page.needed));
             }
+        }
+        self.scratch_needed = scratch_needed;
+        if self.spare_scenes.len() > SPARE_SCENE_LIMIT {
+            self.spare_scenes.truncate(SPARE_SCENE_LIMIT);
         }
         let mut freed = 0usize;
         self.pool.retain(|size, textures| {
             let bytes = texture_bytes(*size);
             let before = textures.len();
-            textures.retain(|(_, returned)| frame.saturating_sub(*returned) <= POOL_IDLE_FRAMES);
+            let once = self.large_sizes.get(size).is_some_and(|(first, last)| first == last);
+            let idle = if once { 0 } else { POOL_IDLE_FRAMES };
+            textures.retain(|(_, returned)| frame.saturating_sub(*returned) <= idle);
             freed += (before - textures.len()) * bytes;
             !textures.is_empty()
         });
@@ -270,6 +315,9 @@ impl Cache {
     }
 
     pub(super) fn take(&mut self, size: (u32, u32)) -> Option<GpuTexture> {
+        if size.0.max(size.1) > PAGE {
+            self.large_sizes.entry(size).or_insert((self.frame, self.frame)).1 = self.frame;
+        }
         let (texture, _) = self.pool.get_mut(&size)?.pop()?;
         self.pool_bytes -= texture_bytes(size);
         Some(texture)
@@ -308,24 +356,36 @@ impl Cache {
         if let Some(index) = last
             && let Some((x, y)) = self.pages[index].alloc(w, h)
         {
+            if let Some(owner) = self.pages[index].owner {
+                let needed = self.pages[index].needed;
+                self.pages[owner].needed = self.pages[owner].needed.max(needed);
+            }
             return Ok(Some((index, x, y)));
         }
         let shared = if last.is_none() && level >= 2 {
             self.pages
                 .iter()
-                .find(|page| page.level == level - 2 && page.height >= padded_height)
+                .position(|page| page.level == level - 2 && page.height >= padded_height)
         } else {
             None
         };
         let owns_texture = shared.is_none();
-        let (height, texture) = if let Some(page) = shared {
+        let needed = crate::budget::scratch_page_height(padded_height);
+        let (height, texture) = if let Some(index) = shared {
+            let page = &self.pages[index];
             (page.height, Some(page.texture.clone()))
-        } else if let Some(texture) = self.take((PAGE, PAGE)) {
-            (PAGE, Some(texture))
-        } else if last.is_none() && padded_height <= SHORT_PAGE_HEIGHT {
-            (SHORT_PAGE_HEIGHT, self.take((PAGE, SHORT_PAGE_HEIGHT)))
         } else {
-            (PAGE, None)
+            let mut reused = None;
+            for height in crate::budget::scratch_reuse_heights(needed) {
+                if height == 0 {
+                    continue;
+                }
+                if let Some(texture) = self.take((PAGE, height)) {
+                    reused = Some((height, Some(texture)));
+                    break;
+                }
+            }
+            reused.unwrap_or((needed, None))
         };
         let texture = match texture {
             Some(texture) => texture,
@@ -343,6 +403,8 @@ impl Cache {
         let mut page = Page {
             level,
             height,
+            needed: 0,
+            owner: shared,
             texture,
             owns_texture,
             scene: self.spare_scenes.pop().unwrap_or_default(),
@@ -351,6 +413,9 @@ impl Cache {
             shelf: 0,
         };
         let (x, y) = page.alloc(w, h).context("scratch page overflow")?;
+        if let Some(owner) = page.owner {
+            self.pages[owner].needed = self.pages[owner].needed.max(page.needed);
+        }
         self.pages.push(page);
         Ok(Some((self.pages.len() - 1, x, y)))
     }
@@ -409,7 +474,7 @@ impl Cache {
     /// style, transform or clip change.
     #[cfg(has_paths)]
     pub(super) fn path(&mut self, item: &Record, state: State) -> Result<Option<gpui::PaintedPath>> {
-        let commands = item.path.as_ref().unwrap();
+        let commands = item.path.unwrap();
         let m = state.matrix;
         let affine = [m.sx, m.ky, m.kx, m.sy, m.tx, m.ty];
         let mask = state.mask();
@@ -512,6 +577,13 @@ pub(super) fn source_key(items: &[Record], scale: f32, source: Rect) -> Vec<u8> 
     )
 }
 
+pub(super) fn shadow_key(items: &[Record], scale: f32, sigma: f32, source: Rect) -> Vec<u8> {
+    let mut key = source_key(items, scale, source);
+    key[0] = 1;
+    key.extend(sigma.to_le_bytes());
+    key
+}
+
 fn records_key(items: &[Record], parameters: &[f32], skip_outer_alpha: bool) -> Vec<u8> {
     // Group keys share the atlas map with opcodes 64 and 65.
     let mut out = vec![0];
@@ -520,7 +592,7 @@ fn records_key(items: &[Record], parameters: &[f32], skip_outer_alpha: bool) -> 
     }
     for (i, item) in items.iter().enumerate() {
         out.extend(item.op.to_le_bytes());
-        if skip_outer_alpha && i == 0 && item.op == 9 {
+        if skip_outer_alpha && i == 0 && matches!(item.op, 9 | 72) {
             continue;
         }
         out.extend((item.p.len() as u32).to_le_bytes());
