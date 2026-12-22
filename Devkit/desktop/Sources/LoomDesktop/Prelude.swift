@@ -5,6 +5,16 @@ struct Prelude {
     let text: String
     let libraries: LoomLibraries
 
+    private static var known: [URL: Prelude] = [:]
+
+    static func cached(_ file: URL?) throws -> Prelude {
+        guard let file else { return try Prelude(nil) }
+        if let made = known[file] { return made }
+        let made = try Prelude(file)
+        known[file] = made
+        return made
+    }
+
     init(_ file: URL?) throws {
         guard let file else {
             text = ""
@@ -108,7 +118,7 @@ final class Environment: LoomEnvironment {
 
     static func parse(_ text: String) throws -> [String: String] {
         var result: [String: String] = [:]
-        for line in text.split(separator: "\n") where line.hasPrefix("\"") {
+        for line in text.split(whereSeparator: { $0 == "\n" || $0 == "\r\n" }) where line.hasPrefix("\"") {
             let body = line.trimmingCharacters(in: .whitespaces)
             guard body.hasSuffix(";"), let pair = body.range(of: "\" = \"") else { throw Failure("bad string line: \(line)") }
             func clean(_ s: Substring) -> String {

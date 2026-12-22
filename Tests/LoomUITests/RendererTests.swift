@@ -411,6 +411,31 @@ final class StructuralAnimationTests: XCTestCase {
         }
     }
 
+    func testFlatRowDrawsAnOversizedCornerRadiusAsACapsule() throws {
+        let doc = try LoomCompiler.compile("""
+        ScrollView {
+            List {
+                for i in [1] key i {
+                    HStack(spacing: 0) {
+                        Rect().frame(width: 100, height: 30).fill(.red).cornerRadius(999)
+                        Rect().frame(width: 100, height: 30).border(.blue, 4).cornerRadius(999)
+                        Spacer()
+                    }.id("row")
+                }
+            }
+        }
+        """)
+        let view = LoomView(document: doc, frame: NSRect(x: 0, y: 0, width: 300, height: 80))
+        view.updateNow()
+        let row = try XCTUnwrap(view.element(id: "row")?.renderObject as? FlatLayer)
+        let pixels = NSBitmapImageRep(cgImage: try XCTUnwrap(row.contents as! CGImage?))
+        func alpha(_ x: CGFloat, _ y: CGFloat) throws -> CGFloat {
+            try XCTUnwrap(pixels.colorAt(x: Int(x * row.contentsScale), y: Int(y * row.contentsScale))).alphaComponent
+        }
+        XCTAssertEqual(try alpha(8, 4), 1, accuracy: 0.01)
+        XCTAssertEqual(try alpha(118, 2), 1, accuracy: 0.01)
+    }
+
     func testDimmedBadgeKeepsItsLocalOriginOverALiftedAvatar() throws {
         let images = FakeImageSource()
         let doc = try LoomCompiler.compile("""
@@ -635,6 +660,23 @@ final class DrawnTextBoxTests: XCTestCase {
         let box = try XCTUnwrap(view.element(id: "a"))
         XCTAssertFalse(box.renderObject is FlatLayer)
         XCTAssertNotNil(box.children.first?.renderObject as? TextLayer)
+    }
+
+    func testShadowFollowsCornersSetWithLabelledArguments() throws {
+        let source = """
+        VStack(spacing: 4) {
+            Rect().background("#ff0000").frame(width: 40, height: 40).cornerRadius(16, curve: "continuous").shadow(8).id("number")
+            Rect().background("#ff0000").frame(width: 40, height: 40).cornerRadius(topLeading: 16, topTrailing: 16).shadow(radius: 8).id("record")
+        }
+        """
+        let view = LoomView(document: try Document(data: LoomCompiler.compile(source).encoded()), frame: NSRect(x: 0, y: 0, width: 100, height: 100))
+        view.updateNow()
+        for (id, roundsBottom) in [("number", true), ("record", false)] {
+            let layer = try XCTUnwrap(view.element(id: id)?.renderObject as? LoomLayer)
+            let path = try XCTUnwrap(layer.shadowPath)
+            XCTAssertFalse(path.contains(CGPoint(x: 1, y: 1)), id)
+            XCTAssertEqual(path.contains(CGPoint(x: 1, y: 39)), !roundsBottom, id)
+        }
     }
 
     func testDrawnBoxKeepsItsCornersWhenItsColourArrivesOrChangesLater() throws {

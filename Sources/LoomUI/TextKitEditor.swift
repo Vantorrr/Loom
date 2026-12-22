@@ -15,9 +15,10 @@ public final class LoomTextKitEditor: NSObject, LoomDocumentTextInput {
     }
 
     struct Composition {
-        let text: NSAttributedString
-        let selection: NSRange
+        var text: NSAttributedString
+        var selection: NSRange
         let attributes: [NSAttributedString.Key: Any]
+        var singleRange = true
     }
 
     public let textStorage = NSTextStorage()
@@ -213,6 +214,7 @@ public final class LoomTextKitEditor: NSObject, LoomDocumentTextInput {
         history.removeAllActions()
         mutateStorage { textStorage.setAttributedString(text) }
         setSelection(NSRange(location: textStorage.length, length: 0), user: false)
+        updateTypingAttributes()
         textDidChange()
     }
 
@@ -261,7 +263,7 @@ public final class LoomTextKitEditor: NSObject, LoomDocumentTextInput {
             let range = replacementRange.location == NSNotFound ? markedRange : clamp(replacementRange)
             mutateStorage { textStorage.replaceCharacters(in: range, with: typed) }
             setSelection(NSRange(location: range.location + typed.length, length: 0), user: false)
-            finishComposition()
+            finishComposition(committed: range == markedRange ? NSRange(location: range.location, length: typed.length) : nil)
             return
         }
         let range = replacementRange.location == NSNotFound ? selection : clamp(replacementRange)
@@ -288,6 +290,8 @@ public final class LoomTextKitEditor: NSObject, LoomDocumentTextInput {
         if composition == nil {
             closeUndoGroup()
             composition = Composition(text: attributedText, selection: selection, attributes: typingAttributes)
+        } else if range != markedRange {
+            composition?.singleRange = false
         }
         let marked = NSAttributedString(string: text, attributes: composition?.attributes ?? typingAttributes)
         mutateStorage { textStorage.replaceCharacters(in: range, with: marked) }
@@ -303,7 +307,7 @@ public final class LoomTextKitEditor: NSObject, LoomDocumentTextInput {
 
     public func unmark() {
         guard composition != nil, allowsInputChanges?() != false else { return }
-        finishComposition()
+        finishComposition(committed: markedRange)
         view?.inputContext?.discardMarkedText()
     }
 
@@ -394,7 +398,8 @@ public final class LoomTextKitEditor: NSObject, LoomDocumentTextInput {
         switch NSStringFromSelector(action) {
         case "copy:": return selection.length > 0
         case "cut:", "delete:": return isEditable && selection.length > 0
-        case "paste:", "pasteAsPlainText:": return isEditable && pasteboard.availableType(from: [.string, .rtf]) != nil
+        case "paste:", "pasteAsPlainText:":
+            return isEditable && (pasteboard.availableType(from: [.string, .rtf]) != nil || pasteboardHandler != nil && pasteboard.types?.isEmpty == false)
         case "undo:": return isEditable && history.canUndo
         case "redo:": return isEditable && history.canRedo
         case "selectAll:": return textStorage.length > 0
@@ -594,10 +599,19 @@ public final class LoomTextKitEditor: NSObject, LoomDocumentTextInput {
                 if right != editor.isRightToLeftParagraph(at: editor.head) { return editor.lineEnd(at: editor.head) }
                 return editor.lineRange(at: editor.head, upstream: editor.isUpstream(at: editor.head)).location
             }
-        case "moveToBeginningOfParagraph:", "moveParagraphBackward:":
+        case "moveToBeginningOfParagraph:":
             return Movement(vertical: false) { editor in editor.paragraphRange(at: editor.head).location }
-        case "moveToEndOfParagraph:", "moveParagraphForward:":
+        case "moveToEndOfParagraph:":
             return Movement(vertical: false) { editor in editor.paragraphEnd(at: editor.head) }
+        case "moveParagraphBackward:":
+            return Movement(vertical: false) { editor in
+                editor.paragraphRange(at: editor.horizontalTarget(forward: false, extending: true)).location
+            }
+        case "moveParagraphForward:":
+            return Movement(vertical: false) { editor in
+                let end = editor.paragraphEnd(at: editor.head)
+                return end > editor.head ? end : editor.paragraphEnd(at: NSMaxRange(editor.paragraphRange(at: end)))
+            }
         case "moveToBeginningOfDocument:", "pageUp:":
             return Movement(vertical: false) { _ in 0 }
         case "moveToEndOfDocument:", "pageDown:":
@@ -790,7 +804,7 @@ public final class LoomTextKitEditor: NSObject, LoomDocumentTextInput {
         if wasOpen, history.groupingLevel > 0 { history.endUndoGrouping() }
     }
 
-    func finishComposition() {
+    func finishComposition(committed: NSRange?) {
         guard let original = composition else { return }
         composition = nil
         markedRange = NSRange(location: NSNotFound, length: 0)
@@ -799,14 +813,21 @@ public final class LoomTextKitEditor: NSObject, LoomDocumentTextInput {
         let initial = original.text.string as NSString
         var prefix = 0
         let shortest = min(final.length, initial.length)
-        while prefix < shortest, final.character(at: prefix) == initial.character(at: prefix) { prefix += 1 }
+        let mark = original.singleRange ? committed : nil
+        let prefixLimit = min(shortest, mark?.location ?? shortest)
+        while prefix < prefixLimit, final.character(at: prefix) == initial.character(at: prefix) { prefix += 1 }
         var suffix = 0
-        while suffix < shortest - prefix, final.character(at: final.length - 1 - suffix) == initial.character(at: initial.length - 1 - suffix) { suffix += 1 }
+        let suffixLimit = min(shortest - prefix, mark.map { final.length - NSMaxRange($0) } ?? shortest)
+        while suffix < suffixLimit, final.character(at: final.length - 1 - suffix) == initial.character(at: initial.length - 1 - suffix) { suffix += 1 }
         let changed = NSRange(location: prefix, length: final.length - prefix - suffix)
         let replaced = original.text.attributedSubstring(from: NSRange(location: prefix, length: initial.length - prefix - suffix))
-        if changed.length > 0 || replaced.length > 0 {
-            if let shouldChangeText, !shouldChangeText(NSRange(location: prefix, length: replaced.length), textStorage.attributedSubstring(from: changed)) {
-                mutateStorage { textStorage.setAttributedString(original.text) }
+        let replacement = textStorage.attributedSubstring(from: changed)
+        if !replaced.isEqual(to: replacement) {
+            if let shouldChangeText, !shouldChangeText(NSRange(location: prefix, length: replaced.length), replacement) {
+                mutateStorage {
+                    if mark != nil { textStorage.replaceCharacters(in: changed, with: replaced) }
+                    else { textStorage.setAttributedString(original.text) }
+                }
                 anchor = original.selection.location
                 head = NSMaxRange(original.selection)
                 textDidChange()
@@ -1020,10 +1041,10 @@ public final class LoomTextKitEditor: NSObject, LoomDocumentTextInput {
 
     func paragraphEnd(at index: Int) -> Int {
         let text = textStorage.string as NSString
-        let paragraph = paragraphRange(at: index)
-        var end = NSMaxRange(paragraph)
-        if end > paragraph.location, text.character(at: end - 1) == 10 { end -= 1 }
-        return max(end, min(index, text.length))
+        let location = min(index, text.length)
+        var end = 0
+        text.getParagraphStart(nil, end: nil, contentsEnd: &end, for: NSRange(location: location, length: 0))
+        return max(end, location)
     }
 
     func wordRange(at index: Int) -> NSRange {

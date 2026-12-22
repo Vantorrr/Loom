@@ -55,10 +55,19 @@ public final class Stage: SceneStage {
         CATransaction.flush()
     }
 
+    var replayTick: Int?
+
     func advance(to time: CFTimeInterval) {
+        if let tick = replayTick {
+            replayTick = tick + 1
+            SnapshotReplay.advance(Double(tick + 1) * Stage.period)
+        }
         now = time
         driver.advance(to: time)
         view.updateNow()
+        if let tick = replayTick {
+            stickers.display(frame: tick * 60 / Stage.framesPerSecond)
+        }
     }
 
     var playsAtRest: Bool {
@@ -73,6 +82,8 @@ public final class Stage: SceneStage {
     func moveClock(to time: CFTimeInterval) { now = time }
 
     func presentMirror() -> LoomBenchMirrorPass? { driver.presentMirror(at: now) }
+
+    func takeEncodingTimes() -> [Double]? { driver.takeEncodingTimes() }
 
     public func set(_ slot: String, _ value: Value, animation: Double) {
         if animation > 0 { view.runtime.set(slot, value, animation: animation) } else { view.runtime.set(slot, value) }
