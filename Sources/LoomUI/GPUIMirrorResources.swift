@@ -1,6 +1,7 @@
 #if (DEBUG || LOOM_BENCH) && os(macOS)
 import AppKit
 import IOSurface
+import LoomGeometry
 
 struct GPUIPictureWork: Equatable {
     var count = 0
@@ -502,10 +503,17 @@ final class GPUIMirrorResources {
     }
 
     private static func stored(_ image: CGImage) -> Data? {
-        guard image.bitsPerComponent == 8, image.bitsPerPixel == 32, image.bitmapInfo.rawValue == LoomBitmap.bgra,
-              image.decode == nil, !image.isMask, image.colorSpace == sRGB,
-              max(image.width, image.height) <= maximumSide, image.width * image.height <= maximumPixels,
-              let data = image.dataProvider?.data as Data?, data.count == image.bytesPerRow * image.height else { return nil }
+        let srgb = image.colorSpace.map { CFEqual($0, sRGB) } ?? false
+        guard LoomGPUIBitmapUpload.storesBGRA(bitsPerComponent: image.bitsPerComponent, bitsPerPixel: image.bitsPerPixel,
+                                              bitmapInfo: image.bitmapInfo.rawValue, hasDecode: image.decode != nil, isMask: image.isMask,
+                                              isSRGB: srgb, width: image.width, height: image.height, bytesPerRow: image.bytesPerRow,
+                                              dataCount: (image.dataProvider?.data as Data?)?.count ?? 0,
+                                              maximumSide: maximumSide, maximumPixels: maximumPixels),
+              let data = image.dataProvider?.data as Data? else { return nil }
+        if LoomGPUIBitmapUpload.needsOpaqueSkipCheck(bitmapInfo: image.bitmapInfo.rawValue),
+           !LoomGPUIBitmapUpload.skipChannelIsOpaque(data, width: image.width, height: image.height, bytesPerRow: image.bytesPerRow) {
+            return nil
+        }
         return data
     }
 

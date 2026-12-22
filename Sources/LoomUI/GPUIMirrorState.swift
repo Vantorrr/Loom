@@ -1,6 +1,7 @@
 #if (DEBUG || LOOM_BENCH) && os(macOS)
 import AppKit
 import IOSurface
+import LoomGeometry
 
 struct GPUILayerGeometry {
     private final class Matrix {
@@ -290,6 +291,27 @@ final class GPUILayerState {
         readFilter = true
         knownFilter = layer.compositingFilter.map { ($0 as? String) ?? ($0 as? CIFilter)?.name ?? "" }
         return knownFilter
+    }
+
+    var hasOnlyUnseenMotion: Bool { LoomGPUIMirrorWalk.unseenMotion(Self.motionPaths(layer)) }
+
+    private static func motionPaths(_ layer: CALayer) -> [String] {
+        guard let keys = layer.animationKeys() else { return [] }
+        var paths: [String] = []
+        for key in keys {
+            guard let animation = layer.animation(forKey: key) else { return [] }
+            if let group = animation as? CAAnimationGroup {
+                guard let children = group.animations, !children.isEmpty else { return [] }
+                for child in children {
+                    guard let path = (child as? CAPropertyAnimation)?.keyPath else { return [] }
+                    paths.append(path)
+                }
+            } else {
+                guard let path = (animation as? CAPropertyAnimation)?.keyPath else { return [] }
+                paths.append(path)
+            }
+        }
+        return paths
     }
 
     var blend: GPUIBlend? {
