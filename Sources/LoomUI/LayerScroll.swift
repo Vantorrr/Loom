@@ -6,8 +6,15 @@ public enum LoomScrollElasticity { case automatic, none }
 public enum LoomLayerScrolling {
     static let unboundedEdge: CGFloat = 1e8
     static let lineScroll: CGFloat = 24
+    static let stripLineScroll: CGFloat = 12
     static let liveEndDelay: Double = 0.05
     static let scrollSettle: Double = 9.23
+
+    @_spi(LoomTools) public static func wheelDistance(_ event: NSEvent, strip: Element? = nil) -> CGFloat {
+        var delta = event.scrollingDeltaY
+        if let strip, strip.style.stripWheel || strip.style.pager || delta == 0 { delta = event.scrollingDeltaX }
+        return -(event.hasPreciseScrollingDeltas ? delta : delta * (strip == nil ? lineScroll : stripLineScroll))
+    }
 
     static func scrollAnimation(duration: Double) -> CASpringAnimation {
         let w = scrollSettle / max(0.05, duration)
@@ -28,6 +35,10 @@ extension Element {
         if y < 0 { return y }
         let maxY = maxScrollOffset
         return y > maxY ? y - maxY : 0
+    }
+
+    var pageDistance: CGFloat {
+        max(1, frame.height - contentInsetTop - contentInsetBottom - 24)
     }
 }
 
@@ -141,7 +152,7 @@ final class LoomLayerScrollMotion {
         latched = target ?? view.layerScrollTarget(at: p)
         guard let e = latched, e.rendered else { return false }
         view.catchNavigation(e)
-        let dy = -(event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : event.scrollingDeltaY * LoomLayerScrolling.lineScroll)
+        let dy = LoomLayerScrolling.wheelDistance(event)
         lastInput = CACurrentMediaTime()
         if view.canDeferToFrames {
             if let p = pending, p.element === e {
@@ -409,7 +420,7 @@ final class LoomLayerScrollMotion {
             knobDrag = (e, 0.5)
             return scrollerMouseDragged(at: p)
         } else {
-            let page = max(1, r.height - 24)
+            let page = e.pageDistance
             view.scroll(e, toOffset: e.scrollOffset.y + (p.y < knob.minY ? -page : page), animated: true)
         }
         return true
@@ -441,7 +452,7 @@ final class LoomLayerScrollMotion {
 
     func keyDown(_ event: NSEvent) -> Bool {
         guard let view, let e = view.layerScrollTarget(at: nil), e.maxScrollOffset > 0 else { return false }
-        let page = max(1, e.frame.height - 24)
+        let page = e.pageDistance
         let y = e.scrollOffset.y
         let target: CGFloat
         switch event.keyCode {
@@ -472,7 +483,19 @@ extension LoomView {
             guard bouncing else { return nil }
             return hit(runtime.root, p, { $0.kind == .scroll && $0.style.elastic != .none })?.0
         }
-        guard let e = firstScroll(), e.rendered, !e.style.hidden else { return nil }
+        var shown = firstScroll()
+        if runtime.hasPagers {
+            func visit(_ element: Element) -> Element? {
+                if element.kind == .scroll { return element }
+                let children = element.isPager ? element.layoutChildren.enumerated().filter { $0.offset == element.selectedPage }.map(\.element) : element.children
+                for child in children {
+                    if let scroll = visit(child) { return scroll }
+                }
+                return nil
+            }
+            shown = visit(runtime.root)
+        }
+        guard let e = shown, e.rendered, !e.style.hidden else { return nil }
         return e
     }
 

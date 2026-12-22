@@ -134,12 +134,13 @@ final class Renderer {
     var liveGlassGroups: [ObjectIdentifier: LoomHostedGlassGroupSlot] = [:]
     var blendingGlassGroupCount = 0
     lazy var blendingGlassContexts = NSMapTable<Element, LoomBlendingGlassContext>.weakToStrongObjects()
-    let infiniteProgressLayers = NSHashTable<CALayer>.weakObjects()
+    let revivableLayers = NSHashTable<CALayer>.weakObjects()
     var gradientSpaces = LoomGradientSpaces()
 
     func reviveAnimations() {
-        for case let layer as InfiniteProgressLayer in infiniteProgressLayers.allObjects {
-            layer.revive()
+        for layer in revivableLayers.allObjects {
+            (layer as? InfiniteProgressLayer)?.revive()
+            (layer as? BarLayer)?.linear?.revive()
         }
     }
     var materialPool: [LoomMaterialKey: [LoomMaterial]] = [:]
@@ -663,11 +664,11 @@ final class Renderer {
         case ObjectIdentifier(CounterLayer.self): l = CounterLayer()
         case ObjectIdentifier(ToggleLayer.self): l = ToggleLayer()
         case ObjectIdentifier(CheckboxLayer.self): l = CheckboxLayer()
-        case ObjectIdentifier(BarLayer.self): l = BarLayer()
+        case ObjectIdentifier(BarLayer.self): l = BarLayer(); revivableLayers.add(l)
         case ObjectIdentifier(StepSliderLayer.self): l = StepSliderLayer()
         case ObjectIdentifier(SpinnerLayer.self): l = SpinnerLayer()
         case ObjectIdentifier(RadialProgressLayer.self): l = RadialProgressLayer()
-        case ObjectIdentifier(InfiniteProgressLayer.self): l = InfiniteProgressLayer(); infiniteProgressLayers.add(l)
+        case ObjectIdentifier(InfiniteProgressLayer.self): l = InfiniteProgressLayer(); revivableLayers.add(l)
         case ObjectIdentifier(VoiceBlobLayer.self): l = VoiceBlobLayer()
         case ObjectIdentifier(WaveformLayer.self): l = WaveformLayer()
         case ObjectIdentifier(StoryRingLayer.self):
@@ -832,7 +833,7 @@ final class Renderer {
         }
         l.removeAllAnimations()
         l.mayMove = false
-        if l.zPosition != 0 { l.zPosition = 0 }
+        if l.modelZPosition != 0 { l.zPosition = 0 }
         if !CATransform3DIsIdentity(l.transform) { l.transform = CATransform3DIdentity }
         l.pressTransform = nil
         if l.modelOpacity != 1 { l.opacity = 1 }
@@ -1107,8 +1108,11 @@ final class Renderer {
     }
 
     static func motionTiming(_ e: Element) -> CAMediaTimingFunction {
-        if let curve = e.style.animationCurve, case let .timing(name) = curve.kind { return curve.timingFunction(name) }
-        return CAMediaTimingFunction(name: .easeInEaseOut)
+        switch e.style.animationCurve?.kind {
+        case let .timing(name)?: return LoomCurve.standard.timingFunction(name)
+        case let .bezier(a, b, c, d)?: return CAMediaTimingFunction(controlPoints: Float(a), Float(b), Float(c), Float(d))
+        default: return CAMediaTimingFunction(name: .easeInEaseOut)
+        }
     }
 
     static func isSoft(_ kind: Substring) -> Bool {
@@ -1160,6 +1164,11 @@ final class Renderer {
 
     private typealias RetiringMasks = [(owner: LoomLayer, mask: LoomSlicedImageMask)]
 
+    private static func finishRetirementInFrame(_ layer: LoomLayer, masks: RetiringMasks) {
+        let finish = { Renderer.finishRetirement(layer, masks: masks) }
+        if !LoomFrameCommit.inNextFrame(finish) { finish() }
+    }
+
     private static func finishRetirement(_ layer: LoomLayer, masks: RetiringMasks) {
         guard layer.owner == nil else { return }
         ImageLayer.endRequests(under: layer)
@@ -1184,7 +1193,7 @@ final class Renderer {
             move.fillMode = .forwards
             move.isRemovedOnCompletion = false
             CATransaction.begin()
-            CATransaction.setCompletionBlock { Renderer.finishRetirement(l, masks: masks) }
+            CATransaction.setCompletionBlock { Renderer.finishRetirementInFrame(l, masks: masks) }
             l.add(move, forKey: slide.fade ? "retireSlide" : "retire")
             if slide.fade {
                 l.add(Renderer.sideOpacity(from: l.presentation()?.opacity ?? l.opacity, to: 0, curve: nil, duration: duration, timing: LoomSlide.fadeTiming(spring: spring, timing: timing)), forKey: "retire")
@@ -1198,7 +1207,7 @@ final class Renderer {
         let from = l.presentation()?.opacity ?? l.opacity
         let o = soft ? Renderer.softFade(from: from, to: 0) : Renderer.sideOpacity(from: from, to: 0, curve: Renderer.sideCurve(side), duration: duration, timing: timing)
         CATransaction.begin()
-        CATransaction.setCompletionBlock { Renderer.finishRetirement(l, masks: masks) }
+        CATransaction.setCompletionBlock { Renderer.finishRetirementInFrame(l, masks: masks) }
         l.add(o, forKey: "retire")
         let (name, target) = Renderer.scaled(kind)
         if name == "softShrink" || name == "nativeSoftShrink" {
@@ -1476,7 +1485,7 @@ final class Renderer {
                 if quietAppears { l.zPosition = -1 }
                 fade = linear
             }
-            CATransaction.setCompletionBlock { Renderer.finishRetirement(l, masks: masks) }
+            CATransaction.setCompletionBlock { Renderer.finishRetirementInFrame(l, masks: masks) }
             l.add(fade, forKey: "retire")
             l.animating = false
             l.opacity = 0
@@ -1605,6 +1614,7 @@ final class Renderer {
 
     func renderScroll(_ scroll: Element, host: CALayer, offset: CGPoint = .zero, removed: [Element] = [], asyncText: Bool) {
         (hostView as? LoomView)?.invalidateRenderedText()
+        (hostView as? LoomView)?.dropStaleTextSelection()
         scopedRenders &+= 1
         if !shiftedLayers.isEmpty {
             var layers = Set<ObjectIdentifier>()
@@ -1710,6 +1720,7 @@ final class Renderer {
     func render(_ rootElement: Element, removed: [Element], animation: Double, explicit: Bool = false, flushCurve: LoomCurve? = nil, asyncText: Bool = false,
                 rootFrame: CGRect? = nil, crossfades: [LoomListRowCrossfade] = []) {
         (hostView as? LoomView)?.invalidateRenderedText()
+        (hostView as? LoomView)?.dropStaleTextSelection()
         renders &+= 1
         if !shiftedLayers.isEmpty {
             var layers = Set<ObjectIdentifier>()
@@ -1834,6 +1845,7 @@ final class Renderer {
             if !outer, !l.motionActionless { outer = true }
         }
         (hostView as? LoomView)?.invalidateRenderedText()
+        (hostView as? LoomView)?.dropStaleTextSelection()
         motionRenders &+= 1
         animation = 0
         animatesEverything = false
@@ -2050,9 +2062,12 @@ final class Renderer {
             }
             return a
         }
-        var lo = max(0, lower((horizontal ? v.minX : v.minY) - margin - pad) - 1)
+        let mirrored = e.layoutParent.flatMap { horizontal && $0.rightToLeft ? $0.frame.width : nil }
+        let near = mirrored.map { $0 - v.maxX } ?? (horizontal ? v.minX : v.minY)
+        let far = mirrored.map { $0 - v.minX } ?? (horizontal ? v.maxX : v.maxY)
+        var lo = max(0, lower(near - margin - pad) - 1)
         if e.isLazyGrid, lo < offsets.count { lo = e.gridRowStart(lo) }
-        let hi = min(offsets.count, lower((horizontal ? v.maxX : v.maxY) + margin - pad) + 1)
+        let hi = min(offsets.count, lower(far + margin - pad) + 1)
         return lo..<max(lo, hi)
     }
 
@@ -2113,7 +2128,7 @@ final class Renderer {
     private func applyZIndex(_ s: ElementStyle, _ l: LoomLayer) {
         let z = CGFloat(s.zIndex)
         l.zIndexed = z != 0
-        if l.zPosition != z { l.zPosition = z }
+        if l.modelZPosition != z { l.zPosition = z }
     }
 
     private func setPinnedZ(_ e: Element, _ z: CGFloat) {
@@ -2604,7 +2619,7 @@ final class Renderer {
             let slide = structural && slideCurve != nil
             let compensating = compensateShifts && !suppressesLayoutAnimations && animation == 0 && rowLevel && moved && !created && !(pinning && navigating) && (shift != 0 || contentMoving || Renderer.moving(l))
             let rowMotion = structural && !slide && rowLevel && !animatesEverything
-            let implicit = rowMotion && shift == 0 && !compensating && !walkingPin && l.zPosition == 0 && !Renderer.moving(l)
+            let implicit = rowMotion && shift == 0 && !compensating && !walkingPin && l.modelZPosition == 0 && !Renderer.moving(l)
             let additive = (rowMotion && !implicit) || compensating
             if implicit { l.mayMove = true } else if !animate && l.mayMove { Renderer.convertImplicit(l) }
             l.curve = animate ? (s.animationCurve ?? LoomCurve(kind: .timing("default"), duration: min(s.animation, limits.duration), delay: 0)) : (structural && !slide && !additive && !implicit ? structuralCurve : nil)
@@ -3052,7 +3067,7 @@ final class Renderer {
         }
         let structural = moved && animation > 0 && !tracking && !still && !holdsRowContent
         let compensating = compensateShifts && !suppressesLayoutAnimations && animation == 0 && rowLevel && moved && !(pinning && navigating) && (shift != 0 || contentMoving || Renderer.moving(l))
-        let implicit = structural && rowLevel && shift == 0 && !compensating && !walkingPin && l.zPosition == 0 && !Renderer.moving(l)
+        let implicit = structural && rowLevel && shift == 0 && !compensating && !walkingPin && l.modelZPosition == 0 && !Renderer.moving(l)
         let additive = (structural && rowLevel && !implicit) || compensating
         if implicit { l.mayMove = true } else if l.mayMove { Renderer.convertImplicit(l) }
         l.curve = structural && !additive && !implicit ? structuralCurve : nil
@@ -3096,10 +3111,12 @@ final class Renderer {
         if l.modelMasksToBounds != clip { l.masksToBounds = clip }
         let radius = clip ? min(e.style.cornerRadius, min(frame.width, frame.height) / 2) : 0
         if l.modelCornerRadius != radius { l.cornerRadius = radius }
-        if sizeChanged || l.paintedContents == nil || !e.dirty.isSubset(of: [.moved, .opacity]) || e.children.contains(where: { $0.touched }) {
+        if sizeChanged || !l.isPainted || !e.dirty.isSubset(of: [.moved, .opacity]) || e.children.contains(where: { $0.touched }) {
             counters.flatPlanned &+= 1
             let plan = Flattener.plan(e, theme: theme, scale: scale, interfaceScale: interfaceScale, text: textSystem, lift: isSourceImage)
-            if cached, plan.overlays.isEmpty, let key = FlatImageKey(plan.ops, size: frame.size, scale: scale, space: l.rasterSpace) {
+            if cached, plan.overlays.isEmpty, l.show(plan.ops, size: frame.size, scale: scale) {
+                l.clearOverlays()
+            } else if cached, plan.overlays.isEmpty, let key = FlatImageKey(plan.ops, size: frame.size, scale: scale, space: l.rasterSpace) {
                 l.clearOverlays()
                 l.generation += 1
                 let image = key.image(plan.ops, size: frame.size, scale: scale)
@@ -3107,7 +3124,7 @@ final class Renderer {
                 else { l.keepDisplayedContents() }
             } else {
                 let prefetch = activeCreateMargin > createMargin
-                let repaint = !rescaling && !prefetch && l.paintedContents != nil && !sizeChanged
+                let repaint = !rescaling && !prefetch && l.isPainted && !sizeChanged
                 counters.flatPainted &+= 1
                 l.paint(plan, size: frame.size, scale: scale, async: prefetch || repaint, repaint: repaint)
             }
@@ -3474,7 +3491,7 @@ final class Renderer {
             l.shadowRadius = s.shadow
             l.shadowOffset = CGSize(width: 0, height: s.shadow / 3)
             l.shadowColor = LoomTheme.rgb(0)
-            l.shadowPath = CGPath(roundedRect: l.bounds, cornerWidth: min(l.cornerRadius, l.bounds.width / 2), cornerHeight: min(l.cornerRadius, l.bounds.height / 2), transform: nil)
+            l.shadowPath = shadowPath(l, e, s)
         } else if l.modelShadowOpacity != 0 {
             l.shadowOpacity = 0
         }
