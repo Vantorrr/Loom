@@ -20,6 +20,7 @@ final class Painter {
     var field: Field?
     var selection: TextSelection?
     let texts = FieldTexts()
+    var chartPointer = CGPoint.zero
     var art: ((String, Canvas, CGRect) -> Bool)?
     var menu: EditMenu?
     var scrolled: (element: Element, at: Double)?
@@ -31,7 +32,7 @@ final class Painter {
         self.images = images
     }
 
-    private func again(_ seconds: Double) { wake = min(wake ?? seconds, seconds) }
+    func again(_ seconds: Double) { wake = min(wake ?? seconds, seconds) }
 
     func paint(_ root: Element, size: CGSize, background: Ink, on canvas: Canvas = Canvas()) -> Double? {
         wake = nil
@@ -269,7 +270,10 @@ final class Painter {
         case .textField, .searchField, .tokenField: input(e, c, bounds)
         case .codeField: code(e, c)
         case .colorPicker: ColorPicker.of(e).paint(c, bounds, clip: s.clip ? radii : nil)
-        case .chart, .chartPreview, .chartLegend, .timePicker, .keyEntry, .voiceBlob, .glassWave, .scene3D, .particles:
+        case .chart: chart(e, c, bounds)
+        case .chartPreview: chartPreview(e, c, bounds)
+        case .chartLegend: chartLegend(e, c, bounds)
+        case .timePicker, .keyEntry, .voiceBlob, .glassWave, .scene3D, .particles:
             Log.note("no drawing for \(e.kind)")
         default: break
         }
@@ -286,10 +290,11 @@ final class Painter {
         }
         c.text(block, x: x, y: y, width: Double(inner.width), align: s.textAlign, tint: content.tint)
         dust(e, c, content, block, CGPoint(x: x, y: y), Double(inner.width))
-        for mark in content.marks where mark.shown > 0 {
-            guard let name = mark.image, let rect = block.rects(mark.start, mark.end, origin: { CGPoint(x: block.lead($0, width: Double(inner.width), align: s.textAlign), y: 0) }).first else { continue }
+        block.forEachImageRect(content.marks, origin: { line in
+            CGPoint(x: block.lead(line, width: Double(inner.width), align: s.textAlign), y: 0)
+        }) { name, rect, shown in
             var c = c
-            c.alpha *= mark.shown
+            c.alpha *= shown
             let side = min(rect.width, rect.height * 1.25)
             image(e, name, c, CGRect(x: CGFloat(x) + rect.minX, y: CGFloat(y) + rect.midY - side / 2, width: rect.width, height: side), Radii())
         }

@@ -315,7 +315,7 @@ public final class LayoutEngine {
 
     public func size(_ e: Element, _ p: CGSize) -> CGSize {
         if rightToLeft || e.storedDirection != 0 { resolveDirection(e) }
-        if e.bit(Element.measuredBit) {
+        if e.bit(Element.measuredBit), !LoomRuntime.baselineReachable(e) {
             let m = e.storedProposal
             if m == p || LayoutEngine.answers(e, m, e.measured, e.widthRange, p) { return e.measured }
             if let memo = e.measureMemo, memo.count > 0, memo.recall(e, p) { return e.measured }
@@ -590,6 +590,12 @@ public final class LayoutEngine {
         c.kind == .spacer && (vertical ? c.storedStyle.height : c.storedStyle.width)?.isFinite == true
     }
 
+    private func limitsCross(_ c: Element, vertical: Bool) -> Bool {
+        let s = c.storedStyle
+        if vertical { return s.width?.isFinite == true || s.widthPercent != nil || s.maxWidth != nil }
+        return s.height?.isFinite == true || s.heightPercent != nil || s.maxHeight != nil
+    }
+
     private func isFlexible(_ c: Element, vertical: Bool) -> Bool {
         if isFixedSpacer(c, vertical: vertical) { return false }
         if c.kind == .spacer || c.storedStyle.grow > 0 { return true }
@@ -608,6 +614,21 @@ public final class LayoutEngine {
         case .image, .toggle, .spinner, .circle, .media, .segments, .svg, .radialProgress, .infiniteProgress, .voiceBlob, .fireTimer, .timePicker, .codeField: return true
         default: return c.storedStyle.width?.isFinite == true || c.storedStyle.widthPercent != nil
         }
+    }
+
+    package func asksNaturalWidth(_ e: Element, within root: Element? = nil) -> Bool {
+        var child = e
+        while child !== root, let parent = child.layoutParent {
+            let style = child.storedStyle
+            if style.width?.isFinite == true || style.maxWidth?.isFinite == true { return false }
+            switch parent.kind {
+            case .hlist, .hscroll: return true
+            case .hstack, .button: if !isFlexible(child, vertical: false), !isRigid(child) { return true }
+            default: break
+            }
+            child = parent
+        }
+        return false
     }
 
     static func isBaseline(_ v: Value) -> Bool {
@@ -1512,7 +1533,7 @@ public final class LayoutEngine {
             var pos: CGFloat = 0
             var gap = spacing
             let overflow = e.storedStyle.alignsOverflow
-            if flexCount == 0 && band == nil {
+            if flexCount == 0 && !anyDeferred {
                 pos = justifiedStart(e, free)
                 if free > 0.5, e.storedStyle.justify == "spaceBetween", children.count > 1 { gap += free / CGFloat(children.count - 1) }
             }
@@ -1529,7 +1550,7 @@ public final class LayoutEngine {
                     return
                 }
                 let own = c.storedStyle.alignSelfValue.map { Align($0, axis: vertical ? 0 : 1) } ?? align
-                let fill = own == .stretch || (vertical ? c.storedStyle.maxWidth : c.storedStyle.maxHeight) == .infinity || c.kind == .divider
+                let fill = own == .stretch || (vertical ? c.storedStyle.maxWidth : c.storedStyle.maxHeight) == .infinity || c.kind == .divider && !limitsCross(c, vertical: vertical)
                 if vertical {
                     if fill { s.width = crossBox }
                     let x = offset(own, crossBox - s.width, pixel: pixel, round: roundCenter, exact: fractionalFrames && c.storedStyle.fractionalFrame, overflow: overflow)

@@ -389,16 +389,7 @@ impl Cache {
         };
         let texture = match texture {
             Some(texture) => texture,
-            None => {
-                // Rendering an empty scene allocates a private render target.
-                let previous = renderer.take_scene_texture();
-                renderer.set_scene_texture(None);
-                let result = renderer.render_scene(&Scene::default(), dimensions(PAGE, height)?);
-                let texture = renderer.take_scene_texture();
-                renderer.set_scene_texture(previous);
-                result?;
-                texture.context("missing scratch page")?
-            }
+            None => renderer.new_scene_texture(dimensions(PAGE, height)?)?,
         };
         let mut page = Page {
             level,
@@ -591,7 +582,7 @@ fn records_key(items: &[Record], parameters: &[f32], skip_outer_alpha: bool) -> 
         out.extend(v.to_le_bytes())
     }
     for (i, item) in items.iter().enumerate() {
-        out.extend(item.op.to_le_bytes());
+        out.extend((item.op | (item.curve as u32) << 16).to_le_bytes());
         if skip_outer_alpha && i == 0 && matches!(item.op, 9 | 72) {
             continue;
         }
