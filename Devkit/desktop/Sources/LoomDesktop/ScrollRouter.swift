@@ -87,13 +87,8 @@ public struct ScrollRouter: Equatable, Sendable {
             axis = locked
         } else {
             axis = redirect || abs(safeDX) > abs(safeDY) ? .horizontal : .vertical
-            if precise {
-                lockedAxis = axis
-                ownerID = nil
-            } else {
-                lockedAxis = nil
-                ownerID = nil
-            }
+            lockedAxis = precise && chain.contains(where: { $0.axis == axis && $0.maxOffset > 0 }) ? axis : nil
+            ownerID = nil
         }
 
         if time.isFinite {
@@ -148,21 +143,6 @@ public struct ScrollRouter: Equatable, Sendable {
         }
 
         return ScrollRouteResult(lockedAxis: axis, steps: steps, unconsumed: remaining)
-    }
-
-    public static func loadMoreNeeded(
-        offset: Double,
-        maxOffset: Double,
-        threshold: Double = 400,
-        alreadyRequested: Bool,
-        loading: Bool
-    ) -> Bool {
-        guard !alreadyRequested, !loading,
-              offset.isFinite, maxOffset.isFinite, threshold.isFinite,
-              maxOffset > 0 else {
-            return false
-        }
-        return (maxOffset - max(0, offset)) < max(0, threshold)
     }
 
     public static func pageOffset(

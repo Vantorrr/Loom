@@ -59,6 +59,58 @@ final class PressTests: XCTestCase {
         XCTAssertEqual(events, ["explain"])
     }
 
+    func testFilterPreservesTypingButAControlAboveItTakesFocus() throws {
+        let doc = try LoomCompiler.compile("""
+        state query = ""
+        VStack(spacing: 0) {
+            TextField("Search", text: $query).fillWidth().frame(height: 40)
+            ZStack(alignment: .topLeading) {
+                Rect().fillWidth().frame(height: 40).takesFocus(false).onTap { emit("filter") }
+                Rect().frame(width: 40, height: 40).onTap { emit("above") }
+            }
+            Rect().fillWidth().frame(height: 40).onTap { emit("query", query) }
+        }
+        """)
+        let size = CGSize(width: 200, height: 120)
+        let screen = try Screen(document: doc, title: "", size: size, state: [:])
+        var events: [String] = []
+        screen.emitted = { name, args in events.append(([name] + args.map(\.text)).joined(separator: " ")); return true }
+        func click(_ x: Int, _ y: Int) {
+            screen.down(CGPoint(x: x, y: y), button: 0, clicks: 1, modifiers: 0)
+            screen.up(CGPoint(x: x, y: y), button: 0, clicks: 1, modifiers: 0)
+        }
+        screen.frame(size, scale: 1, time: 0)
+        click(100, 20)
+        screen.type("ab")
+        click(100, 60)
+        screen.type("cd")
+        click(20, 60)
+        screen.type("ef")
+        click(100, 100)
+        XCTAssertEqual(events, ["filter", "above", "query abcd"])
+    }
+
+    func testEmbeddedFilterPreservesTheOuterField() throws {
+        let size = CGSize(width: 200, height: 80)
+        let window = try Screen(document: LoomCompiler.compile("""
+        VStack(spacing: 0) {
+            TextField("Search").fillWidth().frame(height: 40)
+            Media("screen:filters").fillWidth().frame(height: 40)
+        }
+        """), title: "", size: size, state: [:])
+        let filters = try Screen(document: LoomCompiler.compile("Rect().fillWidth().fillHeight().takesFocus(false).onTap { emit(\"filter\") }"), title: "", size: size, state: [:])
+        var taps = 0
+        filters.emitted = { _, _ in taps += 1; return true }
+        window.embedded = { $0 == "screen:filters" ? filters : nil }
+        window.frame(size, scale: 1, time: 0)
+        for y in [20, 60] {
+            window.down(CGPoint(x: 100, y: y), button: 0, clicks: 1, modifiers: 0)
+            window.up(CGPoint(x: 100, y: y), button: 0, clicks: 1, modifiers: 0)
+        }
+        XCTAssertEqual(taps, 1)
+        XCTAssertTrue(window.editing)
+    }
+
     func testPressesAndDoubleTapsReportThePoint() throws {
         let document = try LoomCompiler.compile("""
         Rect().frame(width: 40, height: 40).margin(leading: 30, top: 10)
@@ -116,6 +168,23 @@ final class PressTests: XCTestCase {
         XCTAssertEqual(events, ["press true", "hold", "press false"])
     }
 
+    func testAPressOnALinkStartsNoLongPress() throws {
+        let document = try LoomCompiler.compile("""
+        VStack { Text("[Terms](terms)").markdown().frame(width: 100, height: 40).onLink { emit("link") } }
+            .onLongPress { emit("hold") }
+        """)
+        let size = CGSize(width: 100, height: 40), point = CGPoint(x: 10, y: 20)
+        let screen = try Screen(document: document, title: "", size: size, state: [:])
+        screen.clock.uptime = { 0 }
+        var events: [String] = []
+        screen.emitted = { name, _ in events.append(name); return true }
+        screen.frame(size, scale: 1, time: 0)
+        screen.down(point, button: 0, clicks: 1, modifiers: 0)
+        screen.frame(size, scale: 1, time: 1)
+        screen.up(point, button: 0, clicks: 1, modifiers: 0)
+        XCTAssertEqual(events, ["link"])
+    }
+
     func testMovingThreePointsCancelsALongPress() throws {
         let document = try LoomCompiler.compile("""
         Rect().frame(width: 100, height: 100).onLongPress { emit("hold") }
@@ -169,5 +238,28 @@ final class PressTests: XCTestCase {
             screen.up(point, button: 0, clicks: 1, modifiers: mask)
         }
         XCTAssertEqual(taps, [["false", ""], ["true", "shift"], ["false", "option"], ["false", "cmd"], ["true", "shift+cmd+option"]])
+    }
+
+    func testDoubleClickPassesThePointAndStillTaps() throws {
+        let document = try LoomCompiler.compile("""
+        VStack {
+            Rect().frame(width: 100, height: 100)
+                .onDoubleTap { emit("double", x, y) }
+                .onTap { emit("tap") }
+        }.padding(20)
+        """)
+        let size = CGSize(width: 140, height: 140), point = CGPoint(x: 50, y: 60)
+        let screen = try Screen(document: document, title: "", size: size, state: [:])
+        var events: [String] = []
+        screen.emitted = { name, args in
+            events.append(([name] + args.map(\.text)).joined(separator: " "))
+            return true
+        }
+        screen.frame(size, scale: 1, time: 0)
+        for clicks in 1...2 {
+            screen.down(point, button: 0, clicks: clicks, modifiers: 0)
+            screen.up(point, button: 0, clicks: clicks, modifiers: 0)
+        }
+        XCTAssertEqual(events, ["tap", "double 30 40", "tap"])
     }
 }

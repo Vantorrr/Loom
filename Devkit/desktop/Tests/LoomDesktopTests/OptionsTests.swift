@@ -11,6 +11,31 @@ final class OptionsTests: XCTestCase {
         XCTAssertEqual(try Options(["screen.loom", "--theme", "themes.json"]).resolvedTheme(mockTheme: "dark"), "Night")
     }
 
+    func testThemeFilesKeepTheirOriginalCase() throws {
+        let file = try Options(["screen.loom", "--theme", "Palette.JSON"])
+        XCTAssertEqual(file.theme?.lastPathComponent, "Palette.JSON")
+        XCTAssertEqual(file.resolvedTheme(mockTheme: "dark"), "Night")
+
+        let named = try Options(["screen.loom", "--theme", "My Palette.JsOn:Custom"])
+        XCTAssertEqual(named.theme?.lastPathComponent, "My Palette.JsOn")
+        XCTAssertEqual(named.resolvedTheme(mockTheme: "dark"), "Custom")
+    }
+
+    func testThemeOptionUsedAsInputTextKeepsTheFixtureTheme() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let screen = folder.appendingPathComponent("fixture.loom").path
+        try Data(#"{"fixture":{"theme":"Night"}}"#.utf8).write(to: folder.appendingPathComponent("desktop.json"))
+
+        for option in ["--type", "--commit", "--preedit"] {
+            let options = try Options([screen, option, "--theme"])
+            XCTAssertEqual(options.resolvedTheme(mockTheme: nil), "Night", option)
+        }
+        XCTAssertEqual(try Options([screen, "--type", "--theme", "--theme", "Day"]).resolvedTheme(mockTheme: nil), "Day")
+        XCTAssertEqual(try Options([screen, "--theme", "themes.json"]).resolvedTheme(mockTheme: nil), "Day")
+    }
+
     func testCustomMockDoesNotInheritFixtureScenario() throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -56,6 +81,14 @@ final class OptionsTests: XCTestCase {
             XCTAssertEqual(start, sample.start, sample.argument)
             XCTAssertEqual(end, sample.end, sample.argument)
         }
+    }
+
+    func testBenchDoesNotNeedTheDemoScreen() throws {
+        let options = try Options(["--bench", "chat-selection", "--json", "out.json"])
+        XCTAssertEqual(options.bench, "chat-selection")
+        XCTAssertEqual(options.report?.lastPathComponent, "out.json")
+        XCTAssertFalse(options.home)
+        XCTAssertNil(options.screen)
     }
 
     func testBenchFrameCountDefaultsOnlyWhenOmitted() throws {

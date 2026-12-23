@@ -108,7 +108,7 @@ A title is a string or a record `["id": key, "title": label, "icon": "image.name
 `"icons": [names]` draws several, 1 pt apart (each further icon widens the slot by 19 pt). An icon that joins or leaves a shown control pops in over 0.2 s and out over 0.25 s, and keeps its layer while its name stays in the list. In right-to-left layout the icons sit before the title.
 
 `glassSize: "xl"` (or `"large"`, `"regular"`) draws the macOS 27 toolbar glass segmented control: 36, 28 or 24 pt high, as wide as the native layout (13 pt titles + 2·7/6/5 pt, 5 pt gaps).
-It draws the platter glass, the white pill, the lifted lens that follows a drag and the press glow, and the binding changes on mouse-up. It needs the Metal glass (`TG_LOOM_METAL_GLASS=1`); without it the standard control is drawn at that size.
+It draws the platter glass, the white pill, the lifted lens that follows a drag and the press glow, and the binding changes on mouse-up. It needs Loom's own glass (`LoomGlassSetup.use(.metal)` or `.use(.gpui)`, see `glass` in the `surface` topic); without it the standard control is drawn at that size.
 
 `fit: true` sizes the control as an icon does: as wide as its titles (each + 32, plus 6) up to the space it gets, then it scrolls, without the 68 pt minimum. On a tinted glass (`.glass(tint: …)`) the titles are white and the pill is white at 0.15.
 
@@ -146,7 +146,9 @@ A 12-fin activity indicator, 20 pt unless framed, in `.color` (default `text`). 
     TextField("Name", text: $name).accessibilityLabel("Name").id("name")
     TextField("Message", text: $draft).lineLimit(5).fillWidth().onTap { sendDraft() }.id("composer")
 
-A native text field. `onChange` runs after every edit with `newValue`, `onTap` on Return. If the Return action immediately clears or replaces the bound text, the built-in AppKit field shows the new text while it stays focused. Active marked text is left alone.
+A native text field. `onChange` runs after every edit with `newValue`, `onTap` on Return. If an action replaces the bound text, the built-in AppKit field shows the new text while it stays focused. Active marked text is left alone.
+- `onChange` may format what was typed by setting the bound slot. When the old and new text have the same letters and digits, the caret stays after the same one; otherwise it moves to the end.
+- `.onRemove { … }` runs on Backspace in an empty field, for example to move back to the field before it.
 - `.disabled(cond)` disables the built-in AppKit field and ends any active editing session when it becomes disabled.
 - `.lineLimit(n)` (or `.lines(n)`) with n ≥ 2 is a growing field: it wraps, grows a line at a time up to n lines, then scrolls; Shift-Return and Option-Return add a line. Without it the field is one line in `loomc`.
 - `.secure()` is a password field; `.limit(n)` a hard character limit; `.placeholderLines(n)` lets the placeholder wrap.

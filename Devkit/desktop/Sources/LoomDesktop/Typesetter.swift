@@ -27,9 +27,12 @@ final class TextBlock {
     let height: Double
     let ascent: Double
     let descent: Double
+    private let indent: Double
     var stamp = 0
 
     fileprivate init(_ key: Typesetter.Key) {
+        let indent = min(key.indent, max(0, key.width - 1))
+        self.indent = indent
         loom_text_begin()
         for span in key.spans {
             if let width = span.attachment {
@@ -39,14 +42,14 @@ final class TextBlock {
                                span.ink.packed, span.background.packed, Float(span.kern))
             }
         }
-        id = loom_text_end(Float(key.width), UInt32(max(0, key.limit)), key.truncation, Float(key.indent))
+        id = loom_text_end(Float(key.width), UInt32(max(0, key.limit)), key.truncation, Float(indent))
         ascent = Double(loom_text_ascent(id))
         descent = Double(loom_text_descent(id))
         lines = Int(loom_text_lines(id))
         truncated = loom_text_truncated(id)
         let id = id, ascent = ascent, descent = descent
         widths = (0..<lines).map { Double(loom_text_line_width(id, UInt32($0))) }
-        let widest = (widths.max() ?? 0).rounded(.up)
+        let widest = max(indent + (widths.first ?? 0), widths.dropFirst().max() ?? 0).rounded(.up)
         if let line = key.lineHeight {
             height = line
             let first: Double = (line - ascent - descent) / 2 + ascent
@@ -75,10 +78,11 @@ final class TextBlock {
 
     func lead(_ line: Int, width: Double, align: Align) -> Double {
         guard widths.indices.contains(line) else { return 0 }
+        let start = line == 0 ? indent : 0
         switch align {
-        case .center: return max(0, ((width - widths[line]) / 2).rounded())
-        case .end: return max(0, width - widths[line])
-        default: return 0
+        case .center: return start + max(0, ((width - start - widths[line]) / 2).rounded())
+        case .end: return max(start, width - widths[line])
+        default: return start
         }
     }
 
@@ -121,12 +125,14 @@ final class Typesetter: TextMeasurer, LoomSpanTextLayout {
         var lineHeight: Double?
     }
 
-    var palette: Palette
+    var palette: Palette { didSet { generation += 1 } }
+    private(set) var generation = 0
     let images: Images
     let spoilers = Spoilers()
     var rects: (TextBlock, Mark, (Int) -> CGPoint) -> [CGRect] = { $0.rects($1.start, $1.end, origin: $2) }
     private var blocks: [Key: TextBlock] = [:]
     private var frame = 0
+    private var waiting: [ObjectIdentifier: Element] = [:]
 
     init(palette: Palette, images: Images) {
         self.palette = palette
@@ -134,6 +140,10 @@ final class Typesetter: TextMeasurer, LoomSpanTextLayout {
     }
 
     func sweep() {
+        for (key, element) in waiting where !images.loading(element.style.image) {
+            element.invalidateLayout()
+            waiting[key] = nil
+        }
         frame += 1
         guard frame % 64 == 0 else { return }
         blocks = blocks.filter { $0.value.stamp + 128 > frame }
@@ -149,6 +159,8 @@ final class Typesetter: TextMeasurer, LoomSpanTextLayout {
         blocks[key] = made
         return made
     }
+
+    func keep(_ block: TextBlock) { block.stamp = frame }
 
     func line(_ text: String, _ face: Face, _ ink: Ink, width: Double = .infinity) -> TextBlock {
         block(Key(spans: [Span(text: text.isEmpty ? "\u{200b}" : text, face: face, ink: ink)], width: width, limit: 1))
@@ -244,12 +256,12 @@ final class Typesetter: TextMeasurer, LoomSpanTextLayout {
     func links(_ e: Element) -> [(text: String, target: String, frame: CGRect)] {
         let content = content(e)
         guard content.marks.contains(where: { $0.link != nil }) else { return [] }
-        let padding = e.style.padding, bytes = Array(content.spans.map(\.text).joined().utf8)
-        let block = block(e, content: content, width: e.frame.width - padding.horizontal)
-        let top = padding.top + max(0, ((e.frame.height - padding.top - padding.bottom - block.size.height) / 2).rounded())
+        let layout = placed(e, content: content)
+        let bytes = Array(layout.text.utf8)
         return content.marks.compactMap { mark in
-            guard let target = mark.link, mark.end <= bytes.count, let first = block.rects(mark.start, mark.end).first else { return nil }
-            let frame = block.rects(mark.start, mark.end).reduce(first) { $0.union($1) }.offsetBy(dx: padding.leading, dy: top)
+            guard let target = mark.link, mark.end <= bytes.count else { return nil }
+            let frame = layout.rects(mark.start..<mark.end).reduce(CGRect.null) { $0.union($1) }
+            guard !frame.isNull else { return nil }
             return (String(decoding: bytes[mark.start..<mark.end], as: UTF8.self), target, frame)
         }
     }
@@ -271,7 +283,10 @@ final class Typesetter: TextMeasurer, LoomSpanTextLayout {
 
     func imageSize(_ element: Element) -> CGSize {
         let s = element.style
-        if s.width == nil, s.height == nil, !s.image.isEmpty, let size = images.size(s.image) { return size }
+        if s.width == nil, s.height == nil, !s.image.isEmpty {
+            if let size = images.size(s.image) { return size }
+            if images.loading(s.image) { waiting[ObjectIdentifier(element)] = element }
+        }
         let side = CGFloat(palette.face(element.effectiveFont).size)
         let w = s.width.flatMap { $0.isFinite ? $0 : nil }, h = s.height.flatMap { $0.isFinite ? $0 : nil }
         return CGSize(width: w ?? h ?? side + 4, height: h ?? w ?? side + 4)
