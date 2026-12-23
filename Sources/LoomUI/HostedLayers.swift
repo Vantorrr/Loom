@@ -255,15 +255,16 @@ extension Renderer {
         let previousVisible = lastHostedPlaybackVisible
         let geometryStable = lastHostedPlaybackGeneration == LoomLayer.geometryGeneration && lastHostedPlaybackBackground == backgroundPlayback
         let hysteresis = dwell == 0
+        let scanAll = scansIdle || visible == nil
         var index = 0
-        while index < (scansIdle ? playingHosts.count : activeHosts.count) {
-            let l = scansIdle ? playingHosts[index] : activeHosts[index]
+        while index < (scanAll ? playingHosts.count : activeHosts.count) {
+            let l = scanAll ? playingHosts[index] : activeHosts[index]
             let playingBefore = playingHosts.count
             let activeBefore = activeHosts.count
             guard let h = l.hosted, h.playsMedia else {
                 removePlayingHost(l)
                 removeActiveHost(l)
-                if scansIdle {
+                if scanAll {
                     if playingHosts.count < playingBefore { continue }
                 } else if activeHosts.count < activeBefore {
                     continue
@@ -300,18 +301,14 @@ extension Renderer {
                 l.hostedViewportClips = clips
                 if Renderer.skipsStableHostedPlayback, dwell == 0, !waiting, geometryStable, clipsStable, let previousVisible, previousVisible == visible,
                    l.hostedGeneration == LoomLayer.geometryGeneration, !l.hostedRect.isNull,
-                   hostedPlaybackUnchanged(l, visible: visible, previous: previousVisible, hysteresis: hysteresis, scrollOrigins: &scrollOrigins) {
+                   hostedPlaybackUnchanged(l, visible: visible, previous: previousVisible, scrollOrigins: &scrollOrigins) {
                     hostedPlaybackSkips &+= 1
                     index += 1
                     continue
                 }
                 var rect = l.hostedRect
-                if let id = l.hostedScrollID, !rect.isNull {
-                    if let origin = hostedScrollOrigin(l, id: id, scrollOrigins: &scrollOrigins) {
-                        rect = rect.offsetBy(dx: origin.x, dy: origin.y)
-                    } else {
-                        rect = l.hostedScrollContent?.convert(rect, to: root) ?? .null
-                    }
+                if !rect.isNull, l.hostedScrollID != nil {
+                    rect = l.hostedScrollContent?.convert(rect, to: root) ?? .null
                 }
                 hostedPlaybackChecks &+= 1
                 let area = hostedPlaybackArea(visible, playing: l.hostedPlaying && hysteresis)
@@ -335,7 +332,7 @@ extension Renderer {
             l.hostedPlaying = playable
             if playable { addActiveHost(l) } else { removeActiveHost(l) }
             h.setPlayable(playable)
-            if !scansIdle, activeHosts.count < activeBefore, !playable { continue }
+            if !scanAll, activeHosts.count < activeBefore, !playable { continue }
             index += 1
         }
         lastHostedPlaybackVisible = visible
@@ -360,7 +357,7 @@ extension Renderer {
         return origin
     }
 
-    private func hostedPlaybackUnchanged(_ l: LoomLayer, visible: CGRect, previous: CGRect, hysteresis: Bool, scrollOrigins: inout [ObjectIdentifier: CGPoint?]) -> Bool {
+    private func hostedPlaybackUnchanged(_ l: LoomLayer, visible: CGRect, previous: CGRect, scrollOrigins: inout [ObjectIdentifier: CGPoint?]) -> Bool {
         var oldVisible = previous
         var newVisible = visible
         if let id = l.hostedScrollID {
@@ -370,8 +367,8 @@ extension Renderer {
         }
         let rect = l.hostedRect
         if l.hostedPlaying {
-            return hostedPlaybackContains(hostedPlaybackArea(oldVisible, playing: hysteresis), rect)
-                && hostedPlaybackContains(hostedPlaybackArea(newVisible, playing: hysteresis), rect)
+            return hostedPlaybackContains(hostedPlaybackArea(oldVisible, playing: true), rect)
+                && hostedPlaybackContains(hostedPlaybackArea(newVisible, playing: true), rect)
         }
         return !rect.intersects(oldVisible) && !rect.intersects(newVisible)
     }
