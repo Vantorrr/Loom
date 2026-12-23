@@ -1318,7 +1318,7 @@ final class TextLayer: LoomLayer {
               (size.height + Self.outset.height * 2) * scale <= CGFloat(LoomRuntimeLimits.bitmapSide - 1) else { return false }
         let plan = TextRasterizer.plan(box, color: color, size: size, scale: scale, inset: inset, align: align, space: rasterSpace, ink: { self.boxInk(box) })
         if gpuiText != nil, plan.key == renderedKey { return true }
-        guard let text = GPUIText.make(box, color: color, plan: plan, scale: scale, previousBox: displayedBox, previous: gpuiText) else {
+        guard let text = GPUIText.make(box, color: color, plan: plan, scale: scale, reusing: gpuiText) else {
             if gpuiText != nil { renderedKey = nil }
             dropGPUIText()
             return false
