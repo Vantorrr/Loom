@@ -260,4 +260,83 @@ final class StreamingRasterTests: XCTestCase {
             XCTAssertLessThanOrEqual(TextRasterizer.shared.cacheBytes - before, 2 * full.bytesPerRow * full.height)
         }
     }
+
+    func testLinkedRichTextKeepsTheUnchangedPrefix() throws {
+        let styles: [[String: Value]] = [
+            [:], ["weight": .string("semibold")], ["italic": .bool(true)], ["code": .bool(true)],
+            ["link": .string("https://example.com/stream")], ["strike": .bool(true)], ["background": .string("accent@0.15")]
+        ]
+        let system = TextSystem(theme: .light)
+        var spans = (0..<80).map { i -> Span in (word.text, styles[i % styles.count]) }
+        var last = try box(system, spans)
+        let streamed = StreamedText()
+        try check(streamed, last, plan(last))
+        var kept = 0
+        for step in 0..<24 {
+            spans.append((step.isMultiple(of: 4) ? "مرحبا next " : "next words ", styles[step % styles.count]))
+            let next = try box(system, spans)
+            if next.unchangedHeight(since: last) != nil { kept += 1 }
+            try check(streamed, next, plan(next))
+            last = next
+        }
+        XCTAssertGreaterThan(kept, 8)
+        XCTAssertTrue(last.drawsInBands)
+    }
+
+    func testWidthAndThemeChangesRedrawTheWholeAnswer() throws {
+        let system = TextSystem(theme: .light)
+        let body = (0..<36).map { i -> Span in
+            i.isMultiple(of: 5) ? (word.text, ["link": .string("https://example.com/\(i)")]) : word
+        }
+        let first = try box(system, body, width: 340)
+        let narrower = try box(system, body + [("tail", [:])], width: 300)
+        let streamed = StreamedText()
+        try check(streamed, first, plan(first))
+        try check(streamed, narrower, plan(narrower))
+        first.recolor(.dark)
+        try check(streamed, first, plan(first))
+        XCTAssertNil(narrower.unchangedHeight(since: first))
+    }
+
+    func testALongLinkedLayerKeepsFinishedBands() throws {
+        let layer = TextLayer()
+        layer.contentsScale = 2
+        layer.inset = Insets(top: 6, leading: 10, bottom: 6, trailing: 10)
+        layer.color = color
+        let system = TextSystem(theme: .light)
+        let styles: [[String: Value]] = [[:], ["code": .bool(true)], ["link": .string("https://example.com/a")], ["background": .string("#8040c080")]]
+        var spans = (0..<90).map { i -> Span in (word.text, styles[i % styles.count]) }
+        func grow() throws -> TextBox {
+            spans.append(("next words ", [:]))
+            let next = try box(system, spans)
+            boxes.append(next)
+            layer.box = next
+            layer.bounds = CGRect(x: 0, y: 0, width: 360, height: next.size.height + 12)
+            layer.refresh()
+            return next
+        }
+        _ = try grow()
+        var before: [CGImage] = []
+        var kept = 0
+        for _ in 0..<10 {
+            TextRasterizer.shared.purge()
+            let box = try grow()
+            XCTAssertGreaterThan(layer.bands.count, 2)
+            let images = layer.bands.map { $0.contents as! CGImage }
+            if let old = before.first, old.width == images[0].width {
+                for (old, new) in zip(before, images).dropLast(2) { XCTAssertTrue(old === new) }
+                kept += 1
+            }
+            before = images
+            let whole = TextLayer()
+            whole.contentsScale = 2
+            whole.inset = layer.inset
+            whole.color = color
+            whole.box = box
+            whole.bounds = layer.bounds
+            whole.refresh()
+            XCTAssertTrue(try picture(layer) == picture(whole))
+        }
+        XCTAssertGreaterThan(kept, 6)
+    }
 }

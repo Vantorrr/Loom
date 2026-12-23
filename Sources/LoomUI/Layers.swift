@@ -370,7 +370,7 @@ final class StreamedText {
         }
 
         func textY(_ row: Int) -> CGFloat {
-            CGFloat(row) / plan.key.scale - TextLayer.outset.height - origin.y
+            LoomStreamTiles.textY(row: row, scale: plan.key.scale, outset: TextLayer.outset.height, originY: origin.y)
         }
 
         func drawText(_ box: TextBox, in ctx: CGContext, bottom: Int, lines: ClosedRange<CGFloat>?) {
@@ -383,7 +383,7 @@ final class StreamedText {
         }
     }
 
-    static let bandHeight = 512
+    static let bandHeight = LoomStreamTiles.defaultBandHeight
     private let lock = NSLock()
     private weak var image: CGImage?
     private var bands: [Band] = []
@@ -419,20 +419,21 @@ final class StreamedText {
         let kept = bands.isEmpty ? nil : keptRows(next, canvas)
         let keptRows = kept?.rows ?? 0
         var drawn: [Band] = []
-        for (index, top) in stride(from: 0, to: canvas.height, by: Self.bandHeight).enumerated() {
-            let height = min(Self.bandHeight, canvas.height - top)
+        for (index, span) in LoomStreamTiles.spans(height: canvas.height, bandHeight: Self.bandHeight).enumerated() {
+            let top = span.top
+            let height = span.height
             let old = index < bands.count ? bands[index] : nil
-            if let old, old.image.height == height, top + height <= keptRows {
+            if let old, LoomStreamTiles.canReuse(span: span, previousHeight: old.image.height, keptRows: keptRows) {
                 drawn.append(old)
                 continue
             }
-            let rows = max(0, min(keptRows - top, height))
-            let first = max(kept?.top ?? -.infinity, canvas.textY(top) - 1)
+            let rows = LoomStreamTiles.copiedRows(span: span, keptRows: keptRows)
+            let dirty = LoomStreamTiles.dirtyTextRange(span: span, keptTop: kept?.top, scale: plan.key.scale, outset: TextLayer.outset.height, originY: canvas.origin.y)
             let image = LoomBitmap.draw(width: canvas.width, height: height, space: plan.key.space) { ctx in
                 if rows > 0, let old {
                     Self.copy(old.image, rows: rows, in: ctx, width: canvas.width, height: height)
                 }
-                canvas.drawText(next, in: ctx, bottom: height + top, lines: first ... max(first, canvas.textY(top + height) + 1))
+                canvas.drawText(next, in: ctx, bottom: height + top, lines: dirty)
             }
             guard let image else {
                 forgetDrawing()
@@ -490,8 +491,8 @@ final class StreamedText {
               old.scale == new.scale, old.color == new.color, old.space == new.space, old.inset == new.inset,
               canvas.origin == TextLayer.origin(box, bounds: CGRect(origin: .zero, size: old.size), inset: old.inset, align: old.align),
               let top = next.unchangedHeight(since: box) else { return nil }
-        let rows = Int(((top + canvas.origin.y + TextLayer.outset.height) * new.scale).rounded(.up))
-        return rows > 0 && rows <= min(canvas.height, pixels.height) ? (top, rows) : nil
+        guard let rows = LoomStreamTiles.keptPixelRows(unchangedTop: top, originY: canvas.origin.y, outset: TextLayer.outset.height, scale: new.scale, canvasHeight: canvas.height, previousHeight: pixels.height) else { return nil }
+        return (top, rows)
     }
 }
 
