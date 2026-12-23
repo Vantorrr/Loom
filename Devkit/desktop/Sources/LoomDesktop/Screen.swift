@@ -68,14 +68,15 @@ final class Screen: LoomRuntimeDelegate {
     private var runtime: LoomRuntime { session.runtime }
 
     init(_ options: Options, state extra: [String: Value] = [:], host: ScreenLibraries? = nil) throws {
+        guard let screenURL = options.screen else { throw Failure(Options.usage) }
         let prelude = try Prelude.cached(options.prelude)
         let scenario = try Scenario(options.mock, name: options.scenario)
         theme = try Palette(file: options.theme, name: options.resolvedTheme(mockTheme: scenario.theme))
         images = try Images(icons: options.icons, media: options.media)
         environment = try Environment(options.strings)
         for (key, value) in scenario.strings { environment.strings[key] = value.text }
-        let source = try String(contentsOf: options.screen, encoding: .utf8)
-        let file = options.screen.standardizedFileURL.resolvingSymlinksInPath()
+        let source = try String(contentsOf: screenURL, encoding: .utf8)
+        let file = screenURL.standardizedFileURL.resolvingSymlinksInPath()
         let folder = file.deletingLastPathComponent()
         do {
             document = try LoomCompiler.compile(source, prelude: prelude.text.isEmpty ? nil : prelude.text, libraries: prelude.libraries,
@@ -95,7 +96,7 @@ final class Screen: LoomRuntimeDelegate {
         rightToLeft = scenario.rightToLeft
         updates = scenario.update
         shade = options.background ?? document.meta["background"]?.asString
-        title = options.title ?? (document.title.isEmpty ? options.screen.deletingPathExtension().lastPathComponent : document.title)
+        title = options.title ?? (document.title.isEmpty ? screenURL.deletingPathExtension().lastPathComponent : document.title)
         initialSize = options.size ?? CGSize(width: scenario.width ?? 420, height: scenario.height ?? 700)
         size = initialSize
         dress(nil)
@@ -425,11 +426,23 @@ final class Screen: LoomRuntimeDelegate {
 
     private func local(_ p: CGPoint) -> CGPoint { placement.inverse?.apply(parent?.placement.apply(p) ?? p) ?? p }
 
-    private func blur() {
+    private func preparePress(at p: CGPoint, button: UInt32) -> Bool {
+        pressedChild = child(p)
+        let childKeepsFocus = pressedChild.map { child in
+            child.painter.menu == nil && child.preparePress(at: child.local(p), button: button)
+        } ?? false
+        guard button == 0, runtime.declinesFocus, let (e, _) = hit(p, { e in
+            e.style.declinesFocus || Self.interactive(e) || e.kind.isScroll || e.kind == .list || e.kind == .hlist
+                || (e.kind == .media && self.nested[Painter.source(e)] != nil)
+        }) else { return childKeepsFocus }
+        return e.style.declinesFocus || (e.kind == .media && childKeepsFocus && nested[Painter.source(e)] === pressedChild)
+    }
+
+    private func blur(keepingFocus: Bool = false) {
         painter.selection = nil
         painter.menu = nil
-        focus(nil)
-        for child in nested.values { child.blur() }
+        if !keepingFocus { focus(nil) }
+        for child in nested.values { child.blur(keepingFocus: keepingFocus) }
     }
 
     func move(_ p: CGPoint, held: Bool, modifiers: UInt32 = 0) {
@@ -524,7 +537,7 @@ final class Screen: LoomRuntimeDelegate {
         longPress = nil
     }
 
-    func down(_ p: CGPoint, button: UInt32, clicks: Int, modifiers: UInt32) {
+    func down(_ p: CGPoint, button: UInt32, clicks: Int, modifiers: UInt32, keepingFocus: Bool? = nil) {
         tooltips.dismiss()
         if let menu = painter.menu {
             pressStart = p
@@ -533,12 +546,13 @@ final class Screen: LoomRuntimeDelegate {
         }
         guard parent != nil || CGRect(origin: .zero, size: size).contains(p) else { return }
         pressedAt = p
-        pressedChild = child(p)
-        for other in nested.values where other !== pressedChild { other.blur() }
+        let keep = keepingFocus ?? preparePress(at: p, button: button)
+        func resign() { if !keep { focus(nil) } }
+        for other in nested.values where other !== pressedChild { other.blur(keepingFocus: keep) }
         if let pressedChild {
-            focus(nil)
+            resign()
             painter.selection = nil
-            return pressedChild.down(pressedChild.local(p), button: button, clicks: clicks, modifiers: modifiers)
+            return pressedChild.down(pressedChild.local(p), button: button, clicks: clicks, modifiers: modifiers, keepingFocus: keep)
         }
         hover(p)
         if button == 1 { return menu(p) }
@@ -555,12 +569,12 @@ final class Screen: LoomRuntimeDelegate {
         pressedSpoiler = spoiler(at: p)
         if pressedSpoiler != nil {
             painter.selection = nil
-            return focus(nil)
+            return resign()
         }
-        if select(p, clicks: clicks, extending: modifiers & 1 != 0) { return focus(nil) }
+        if select(p, clicks: clicks, extending: modifiers & 1 != 0) { return resign() }
         if !selectingText, link(at: p) == nil { grab(at: p) }
         guard let (e, local) = hit(p, Self.interactive) else {
-            focus(nil)
+            resign()
             return
         }
         if e.kind == .colorPicker {
@@ -573,6 +587,7 @@ final class Screen: LoomRuntimeDelegate {
         clearing = clears(e, at: local)
         if clearing { return }
         if Field.takes(e) {
+            guard !keep || painter.field?.element === e else { return }
             focus(e, notify: false)
             if let field = painter.field {
                 settle(field)
@@ -592,7 +607,7 @@ final class Screen: LoomRuntimeDelegate {
             }
             return
         }
-        focus(nil)
+        resign()
         if e.kind == .slider || e.kind == .stepSlider {
             drag = e
             slide(e, p)
@@ -741,7 +756,7 @@ final class Screen: LoomRuntimeDelegate {
     }
 
     private func chip(_ e: Element, _ p: CGPoint) -> Int? {
-        type.chips(ChartState.of(e).data.series.map(\.name), width: e.frame.width).frames.firstIndex { $0.contains(p) }
+        ChartLegendLayout.hit(at: p, frames: type.chips(ChartState.of(e).data.series.map(\.name), width: e.frame.width).frames)
     }
 
     private func toggleSeries(_ e: Element, _ index: Int, alone: Bool) {
