@@ -158,7 +158,7 @@ def closure(root: pathlib.Path, screens: dict[str, str]) -> dict[str, str]:
         found[name] = text
         parent = pathlib.PurePosixPath(file.parent.relative_to(folder))
         for value in re.findall(
-            r'^import [^"\r\n]*"(\.{1,2}/[^"\\:\x00-\x1f]+\.loom)"', text, re.MULTILINE
+            r'^[ \t]*import[ \t]+[^"\r\n]*"(\.{1,2}/[^"\\:\x00-\x1f]+\.loom)"', text, re.MULTILINE
         ):
             module = pathlib.PurePosixPath(normpath(parent / value))
             target = pathlib.PurePosixPath(normpath(path.parent / value))
@@ -261,6 +261,7 @@ def fresh(folder):
 
 def localized_lines(lines, text):
     words = set(re.findall(r"[\w.]+", text))
+    words |= {word.removesuffix("_other") for word in words}
     kept = []
     for line in lines:
         match = re.match(r'\s*"([^"]+)"\s*=\s*"', line)

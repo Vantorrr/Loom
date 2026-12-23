@@ -35,12 +35,7 @@ public final class LoomDocumentModalView: LoomPresentationSlot {
         }
     }
 
-    enum Carrier: String {
-        case chrome
-        case box
-        case content
-        case flight
-    }
+    typealias Carrier = LoomDocumentModalCarrier
 
     public let loomView: LoomView
     public let containerHost = LoomPresentationHost(frame: .zero)
@@ -125,13 +120,13 @@ public final class LoomDocumentModalView: LoomPresentationSlot {
     }
 
     public var pageFrame: NSRect {
-        guard let element = loomView.element(id: "modal.page") else { return clipFrame }
-        return loomView.layoutFrame(of: element).offsetBy(dx: -containerFrame.minX, dy: -containerFrame.minY)
+        LoomDocumentModal.relativeFrame(loomView.element(id: "modal.page").map { loomView.layoutFrame(of: $0) },
+                                        container: containerFrame, missing: clipFrame)
     }
 
     public var clipFrame: NSRect {
-        guard let element = loomView.element(id: "modal.content") else { return containerHost.bounds }
-        return loomView.layoutFrame(of: element).offsetBy(dx: -containerFrame.minX, dy: -containerFrame.minY)
+        LoomDocumentModal.relativeFrame(loomView.element(id: "modal.content").map { loomView.layoutFrame(of: $0) },
+                                        container: containerFrame, missing: containerHost.bounds)
     }
 
     @discardableResult
@@ -167,12 +162,7 @@ public final class LoomDocumentModalView: LoomPresentationSlot {
     }
 
     public func set(_ values: [String: Value], animation: (duration: Double, curve: LoomCurve?)? = nil) {
-        var changed = false
-        for (key, value) in values where loomView.runtime.value(of: key) != value {
-            loomView.runtime.set(key, value)
-            changed = true
-        }
-        guard changed else { return }
+        guard LoomDocumentModal.apply(values, to: loomView.runtime) else { return }
         LoomDocumentModalView.joinRunLoopCommit()
         if let animation { loomView.runtime.animateNextFlush(animation.duration, curve: animation.curve) }
         loomView.updateNow()
@@ -209,30 +199,19 @@ public final class LoomDocumentModalView: LoomPresentationSlot {
     func play(_ event: String, _ arguments: [Value], moving carriers: [Carrier] = [], content: NSView? = nil, flight: CALayer? = nil, holdsLastFrame: Bool = false, completion: (() -> Void)? = nil) {
         LoomDocumentModalView.joinRunLoopCommit()
         loomView.handle(event, arguments)
-        var done: String?
-        if case let .record(moves)? = value("moves") { done = moves["done"]?.asString }
-        var pending = completion
-        for carrier in carriers {
-            let ends = carrier.rawValue == done
-            let id = "modal.motion." + carrier.rawValue
-            let end = ends ? pending : nil
-            let applied: Bool
+        LoomDocumentModalMotionPlan.run(carriers: carriers, movesValue: value("moves"), completion: completion) { carrier, id, end in
             switch carrier {
             case .chrome:
-                applied = loomView.mirrorKeyframes(of: id, onto: view, holdsLastFrame: holdsLastFrame, completesWhenCut: true, completion: end)
+                return loomView.mirrorKeyframes(of: id, onto: view, holdsLastFrame: holdsLastFrame, completesWhenCut: true, completion: end)
             case .box:
-                applied = loomView.mirrorKeyframes(of: id, onto: containerHost, holdsLastFrame: holdsLastFrame, completesWhenCut: true, completion: end)
+                return loomView.mirrorKeyframes(of: id, onto: containerHost, holdsLastFrame: holdsLastFrame, completesWhenCut: true, completion: end)
             case .content:
-                applied = content.map { loomView.mirrorKeyframes(of: id, onto: $0, holdsLastFrame: holdsLastFrame, completesWhenCut: true, completion: end) } ?? false
+                return content.map { loomView.mirrorKeyframes(of: id, onto: $0, holdsLastFrame: holdsLastFrame, completesWhenCut: true, completion: end) } ?? false
             case .flight:
-                applied = flight.map { loomView.mirrorKeyframes(of: id, onto: $0, holdsLastFrame: holdsLastFrame, completesWhenCut: true, completion: end) } ?? false
-            }
-            if applied, ends {
-                pending = nil
+                return flight.map { loomView.mirrorKeyframes(of: id, onto: $0, holdsLastFrame: holdsLastFrame, completesWhenCut: true, completion: end) } ?? false
             }
         }
         loomView.forgetKeyframeMirrors()
-        pending?()
     }
 
     public func play(_ event: String, _ arguments: [Value], onto elements: [String: [String]]) {
@@ -248,11 +227,10 @@ public final class LoomDocumentModalView: LoomPresentationSlot {
     }
 
     private func makeMedia(_ element: Element) -> LoomNativeControl? {
-        let name = element.style.image
-        if name.hasPrefix("modal:content") {
-            return contentControl
+        switch LoomDocumentModal.MediaSlot(element.style.image) {
+        case .content: return contentControl
+        case .footer: return footerView.map(HostedControl.init(view:))
+        case nil: return nil
         }
-        guard name == "modal:footerView" else { return nil }
-        return footerView.map(HostedControl.init(view:))
     }
 }

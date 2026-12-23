@@ -100,6 +100,7 @@ package enum LoomRegex {
         case character(Predicate, Int)
         case split(Int, Int)
         case loop(Int, Int)
+        case enterLoop(Int, Int)
         case assertion(Assertion, Int)
         case save(Int, Int)
     }
@@ -140,6 +141,7 @@ package enum LoomRegex {
         let slotCount: Int
         let hasWordAssertions: Bool
         let stepsPerPosition: Int
+        let hasNullableRepetition: Bool
 
         let expandedBytes: Int
 
@@ -149,6 +151,7 @@ package enum LoomRegex {
 
         init(_ tree: PatternNode, expandedBytes: Int, capturedGroups: Int? = nil) {
             self.expandedBytes = expandedBytes
+            hasNullableRepetition = LoomRegex.hasNullableRepetition(tree)
             var program: [Instruction] = [.accept]
             if let capturedGroups {
                 program.append(.save(1, 0))
@@ -228,6 +231,8 @@ package enum LoomRegex {
                 case let .loop(first, second):
                     pending.append(first)
                     pending.append(second)
+                case let .enterLoop(branch, _):
+                    pending.append(branch)
                 case let .assertion(test, continuation):
                     let left = index == view.startIndex ? nil : view[view.index(before: index)].value
                     if test.accepts(left: left, right: atEnd ? nil : scalarValue) { pending.append(continuation) }
@@ -334,6 +339,16 @@ package enum LoomRegex {
         return compiled
     }
 
+    private static func saveCapture(_ slot: Int, position: Int, groupStartSlot: Int, slots: inout CaptureSlots) {
+        if slot < 2 {
+            slots[slot] = Int16(position)
+        } else if slot == groupStartSlot {
+            slots[2] = Int16(position)
+        } else if slot == groupStartSlot + 1 {
+            slots[3] = Int16(position)
+        }
+    }
+
     private static func addThread(
         _ thread: Thread,
         position: Int,
@@ -351,24 +366,7 @@ package enum LoomRegex {
         while var t = stack.popLast() {
             workRemaining -= 1
             if workRemaining <= 0 { return }
-            if visited[t.pc] == generation {
-                if stack.isEmpty { return }
-                switch program[t.pc] {
-                case let .loop(_, exit):
-                    stack.append(Thread(pc: exit, slots: t.slots))
-                case let .save(_, continuation):
-                    stack.append(Thread(pc: continuation, slots: t.slots))
-                case let .assertion(test, continuation):
-                    let left = position > 0 ? scalars[position - 1].value : nil
-                    let right = position < scalars.count ? scalars[position].value : nil
-                    if test.accepts(left: left, right: right) {
-                        stack.append(Thread(pc: continuation, slots: t.slots))
-                    }
-                default:
-                    break
-                }
-                continue
-            }
+            if visited[t.pc] == generation { continue }
             visited[t.pc] = generation
             switch program[t.pc] {
             case let .split(first, second):
@@ -377,6 +375,9 @@ package enum LoomRegex {
             case let .loop(first, second):
                 stack.append(Thread(pc: second, slots: t.slots))
                 stack.append(Thread(pc: first, slots: t.slots))
+            case let .enterLoop(branch, _):
+                t.pc = branch
+                stack.append(t)
             case let .assertion(test, continuation):
                 let left = position > 0 ? scalars[position - 1].value : nil
                 let right = position < scalars.count ? scalars[position].value : nil
@@ -385,13 +386,7 @@ package enum LoomRegex {
                     stack.append(t)
                 }
             case let .save(slot, continuation):
-                if slot < 2 {
-                    t.slots[slot] = Int16(position)
-                } else if slot == groupStartSlot {
-                    t.slots[2] = Int16(position)
-                } else if slot == groupStartSlot + 1 {
-                    t.slots[3] = Int16(position)
-                }
+                saveCapture(slot, position: position, groupStartSlot: groupStartSlot, slots: &t.slots)
                 t.pc = continuation
                 stack.append(t)
             case .accept, .character:
@@ -400,7 +395,179 @@ package enum LoomRegex {
         }
     }
 
-    private static func searchNext(
+    private struct LoopActivation: Hashable {
+        let loop: Int
+        let position: Int
+    }
+
+    private struct EvaluationKey: Hashable {
+        let pc: Int
+        let position: Int
+        let active: [LoopActivation]
+    }
+
+    private struct MatchOutcome {
+        var slots: CaptureSlots
+        var written: UInt8
+    }
+
+    private final class ProgramEvaluation {
+        private enum Frame {
+            case passthrough(EvaluationKey)
+            case split(EvaluationKey, Int)
+            case loop(EvaluationKey, Int)
+            case save(EvaluationKey, Int, Int)
+        }
+
+        private struct State {
+            let pc: Int
+            let position: Int
+            let active: [LoopActivation]
+        }
+
+        let scalars: [Unicode.Scalar]
+        let program: [Instruction]
+        let groupStartSlot: Int
+        var workRemaining: Int
+        private var memo: [EvaluationKey: MatchOutcome?] = [:]
+        private var entering: Set<EvaluationKey> = []
+
+        init(scalars: [Unicode.Scalar], program: [Instruction], groupStartSlot: Int, workRemaining: Int) {
+            self.scalars = scalars
+            self.program = program
+            self.groupStartSlot = groupStartSlot
+            self.workRemaining = workRemaining
+        }
+
+        private func captureIndex(_ slot: Int) -> Int? {
+            if slot < 2 { return slot }
+            if slot == groupStartSlot { return 2 }
+            if slot == groupStartSlot + 1 { return 3 }
+            return nil
+        }
+
+        private func write(_ slot: Int, position: Int, outcome: MatchOutcome) -> MatchOutcome {
+            guard let index = captureIndex(slot), outcome.written & (1 << UInt8(index)) == 0 else { return outcome }
+            var made = outcome
+            made.slots[index] = Int16(position)
+            made.written |= 1 << UInt8(index)
+            return made
+        }
+
+        private func activeLoops(_ active: [LoopActivation], at position: Int) -> [LoopActivation] {
+            var seen = Set<Int>()
+            return active.filter { $0.position == position && seen.insert($0.loop).inserted }.sorted { $0.loop < $1.loop }
+        }
+
+        private func key(_ state: State) -> EvaluationKey {
+            EvaluationKey(pc: state.pc, position: state.position, active: activeLoops(state.active, at: state.position))
+        }
+
+        func evaluate(_ pc: Int, position: Int, active activeInput: [LoopActivation]) -> MatchOutcome? {
+            var pending: State? = State(pc: pc, position: position, active: activeInput)
+            var frames: [Frame] = []
+            var result: MatchOutcome?
+            while true {
+                if let state = pending {
+                    let key = key(state)
+                    if let cached = memo[key] {
+                        pending = nil
+                        result = cached
+                        continue
+                    }
+                    if entering.contains(key) || workRemaining <= 0 {
+                        pending = nil
+                        result = nil
+                        continue
+                    }
+                    workRemaining -= 1
+                    entering.insert(key)
+                    switch program[state.pc] {
+                    case .accept:
+                        entering.remove(key)
+                        result = MatchOutcome(slots: .init(repeating: -1), written: 0)
+                        memo[key] = result
+                        pending = nil
+                    case let .character(predicate, continuation):
+                        if state.position < scalars.count, predicate.accepts(scalars[state.position].value) {
+                            frames.append(.passthrough(key))
+                            pending = State(pc: continuation, position: state.position + 1, active: key.active)
+                        } else {
+                            entering.remove(key)
+                            result = nil
+                            memo[key] = result
+                            pending = nil
+                        }
+                    case let .split(first, second):
+                        frames.append(.split(key, second))
+                        pending = State(pc: first, position: state.position, active: key.active)
+                    case let .loop(first, second):
+                        if key.active.contains(where: { $0.loop == state.pc }) {
+                            frames.append(.passthrough(key))
+                            pending = State(pc: second, position: state.position, active: key.active)
+                        } else {
+                            var active = key.active
+                            active.append(LoopActivation(loop: state.pc, position: state.position))
+                            frames.append(.loop(key, second))
+                            pending = State(pc: first, position: state.position, active: active)
+                        }
+                    case let .enterLoop(branch, loop):
+                        var active = key.active
+                        active.append(LoopActivation(loop: loop, position: state.position))
+                        frames.append(.passthrough(key))
+                        pending = State(pc: branch, position: state.position, active: active)
+                    case let .assertion(test, continuation):
+                        let left = state.position > 0 ? scalars[state.position - 1].value : nil
+                        let right = state.position < scalars.count ? scalars[state.position].value : nil
+                        if test.accepts(left: left, right: right) {
+                            frames.append(.passthrough(key))
+                            pending = State(pc: continuation, position: state.position, active: key.active)
+                        } else {
+                            entering.remove(key)
+                            result = nil
+                            memo[key] = result
+                            pending = nil
+                        }
+                    case let .save(slot, continuation):
+                        frames.append(.save(key, slot, state.position))
+                        pending = State(pc: continuation, position: state.position, active: key.active)
+                    }
+                    continue
+                }
+
+                guard let frame = frames.popLast() else { return result }
+                switch frame {
+                case let .passthrough(key):
+                    entering.remove(key)
+                    memo[key] = result
+                case let .split(key, second):
+                    if result != nil {
+                        entering.remove(key)
+                        memo[key] = result
+                    } else {
+                        frames.append(.passthrough(key))
+                        pending = State(pc: second, position: key.position, active: key.active)
+                    }
+                case let .loop(key, second):
+                    if result != nil {
+                        entering.remove(key)
+                        memo[key] = result
+                    } else {
+                        frames.append(.passthrough(key))
+                        pending = State(pc: second, position: key.position, active: key.active)
+                    }
+                case let .save(key, slot, position):
+                    entering.remove(key)
+                    if let outcome = result {
+                        result = write(slot, position: position, outcome: outcome)
+                    }
+                    memo[key] = result
+                }
+            }
+        }
+    }
+
+    private static func searchNextStateMachine(
         scalars: [Unicode.Scalar],
         from origin: Int,
         compiled: Program,
@@ -472,6 +639,63 @@ package enum LoomRegex {
         return workRemaining > 0 ? best : nil
     }
 
+    private static func searchNext(
+        scalars: [Unicode.Scalar],
+        from origin: Int,
+        compiled: Program,
+        scratch: inout SearchScratch,
+        workRemaining: inout Int
+    ) -> CaptureSlots? {
+        if !compiled.hasNullableRepetition {
+            return searchNextStateMachine(scalars: scalars, from: origin, compiled: compiled, scratch: &scratch, workRemaining: &workRemaining)
+        }
+        let evaluation = ProgramEvaluation(scalars: scalars, program: compiled.instructions, groupStartSlot: scratch.groupStartSlot, workRemaining: workRemaining)
+        var position = origin
+        while position <= scalars.count && evaluation.workRemaining > 0 {
+            if let outcome = evaluation.evaluate(compiled.start, position: position, active: []) {
+                workRemaining = evaluation.workRemaining
+                return outcome.slots
+            }
+            position += 1
+        }
+        workRemaining = evaluation.workRemaining
+        return nil
+    }
+
+    private static func hasNullableRepetition(_ node: PatternNode) -> Bool {
+        switch node {
+        case .character, .assertion:
+            return false
+        case let .sequence(nodes), let .alternatives(nodes):
+            return nodes.contains(where: hasNullableRepetition)
+        case let .repeatNode(body, repetition):
+            return (repetition != .optional && nullable(body)) || hasNullableRepetition(body)
+        case let .group(_, body):
+            return hasNullableRepetition(body)
+        case let .counted(body, _, maximum):
+            return (maximum == nil && nullable(body)) || hasNullableRepetition(body)
+        }
+    }
+
+    private static func nullable(_ node: PatternNode) -> Bool {
+        switch node {
+        case .character:
+            return false
+        case .assertion:
+            return true
+        case let .sequence(nodes):
+            return nodes.allSatisfy(nullable)
+        case let .alternatives(nodes):
+            return nodes.contains(where: nullable)
+        case let .repeatNode(body, repetition):
+            return repetition != .oneOrMore || nullable(body)
+        case let .group(_, body):
+            return nullable(body)
+        case let .counted(body, minimum, maximum):
+            return maximum == 0 || minimum == 0 || nullable(body)
+        }
+    }
+
     private static func compile(_ node: PatternNode, next: Int, program: inout [Instruction], captures: Bool) -> Int {
         let instruction: Instruction
         switch node {
@@ -497,7 +721,12 @@ package enum LoomRegex {
                 program.append(.accept)
                 let branch = compile(body, next: loop, program: &program, captures: captures)
                 program[loop] = .loop(branch, next)
-                return repetition == .oneOrMore ? branch : loop
+                guard repetition == .oneOrMore else { return loop }
+                if nullable(body) {
+                    program.append(.enterLoop(branch, loop))
+                    return program.count - 1
+                }
+                return branch
             }
         case let .counted(body, minimum, maximum):
             var tail = next
@@ -513,7 +742,14 @@ package enum LoomRegex {
                 program.append(.accept)
                 let branch = compile(body, next: loop, program: &program, captures: captures)
                 program[loop] = .loop(branch, next)
-                tail = minimum == 0 ? loop : branch
+                if minimum == 0 {
+                    tail = loop
+                } else if nullable(body) {
+                    program.append(.enterLoop(branch, loop))
+                    tail = program.count - 1
+                } else {
+                    tail = branch
+                }
                 required = max(0, minimum - 1)
             }
             for _ in 0..<required {

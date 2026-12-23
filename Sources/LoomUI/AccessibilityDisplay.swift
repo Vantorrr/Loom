@@ -1,16 +1,27 @@
-import AppKit
+import Foundation
 import LoomCore
 
 public enum LoomAccessibilityDisplay {
-    public static var reduceMotion: () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
-    public static var reduceTransparency: () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency }
+    public static var reduceMotion: () -> Bool = { LoomView.input.reducesMotion }
+    public static var reduceTransparency: () -> Bool = { LoomView.input.reducesTransparency }
 
     static let motionSlot = "env.reduceMotion"
     static let transparencySlot = "env.reduceTransparency"
-    private static let runtimes = NSHashTable<LoomRuntime>.weakObjects()
-    private static var observer: NSObjectProtocol?
+    private static var runtimes = LoomWeakSet<LoomRuntime>()
+    private static var observer: LoomEventMonitor?
+
+    private static let motionSource: Void = {
+        LoomStandardLibrary.reduceMotionSource = (
+            current: { LoomView.input.reducesMotion },
+            observe: { LoomView.input.onAccessibilityChange($0).cancel })
+    }()
+
+    static func installMotionSource() {
+        _ = motionSource
+    }
 
     static func seeded(_ state: [String: Value], for document: Document) -> [String: Value] {
+        installMotionSource()
         var state = state
         for (slot, read) in [(motionSlot, reduceMotion), (transparencySlot, reduceTransparency)] where state[slot] == nil && document.slot(named: slot) != nil {
             state[slot] = .bool(read())
@@ -20,16 +31,14 @@ public enum LoomAccessibilityDisplay {
 
     static func adopt(_ runtime: LoomRuntime) {
         guard runtime.value(of: motionSlot) != nil || runtime.value(of: transparencySlot) != nil else { return }
-        runtimes.add(runtime)
+        runtimes.insert(runtime)
         sync(runtime)
         guard observer == nil else { return }
-        observer = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil, queue: .main) { _ in
-            refresh()
-        }
+        observer = LoomView.input.onAccessibilityChange { refresh() }
     }
 
     public static func refresh() {
-        for runtime in runtimes.allObjects { sync(runtime) }
+        for runtime in runtimes.live { sync(runtime) }
     }
 
     private static func sync(_ runtime: LoomRuntime) {

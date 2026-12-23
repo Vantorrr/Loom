@@ -2,26 +2,42 @@ mod access;
 #[cfg(target_os = "windows")]
 mod clipboard;
 #[cfg(target_os = "windows")]
+mod dialogs;
+#[cfg(target_os = "windows")]
 mod displays;
 mod drops;
 mod field;
+mod glass;
 mod glide;
+mod idle;
 #[cfg(feature = "capture")]
 mod lifecycle;
 mod media;
 #[cfg(target_os = "linux")]
 mod monitors;
+#[cfg(target_os = "windows")]
+mod network;
 mod pinch;
 #[cfg(target_os = "linux")]
 mod notifications;
+#[cfg(target_os = "windows")]
+mod notify_icon;
+#[cfg(target_os = "linux")]
+mod player;
 #[cfg(target_os = "linux")]
 mod portal;
 mod scroll;
+#[cfg(target_os = "windows")]
+mod sounds;
 mod stage;
 mod surface;
 mod text;
 #[cfg(target_os = "windows")]
 mod trace;
+#[cfg(target_os = "linux")]
+mod tray;
+#[cfg(target_os = "windows")]
+mod transport;
 mod window;
 #[cfg(target_os = "windows")]
 mod workspace;

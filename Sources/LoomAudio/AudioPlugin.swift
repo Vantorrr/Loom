@@ -1,4 +1,4 @@
-import AppKit
+import Foundation
 import LoomAudioPayload
 import LoomCore
 import LoomUI
@@ -6,13 +6,25 @@ import LoomSIMD
 
 public enum LoomAudio {
     private static var installed = false
+    private static let memoryPressure: DispatchSourceMemoryPressure = {
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+        source.setEventHandler { LoomAudioLibrary.clearCache() }
+        source.resume()
+        return source
+    }()
 
     public static var soundLoader: ((_ name: String, _ completion: @escaping (Data?) -> Void) -> Void)?
     public static var muted = false
-    public static let maxVoices: [LoomTrust: Int] = [.untrusted: 4, .user: 16, .app: 32]
-    public static let maxVolume: [LoomTrust: Float] = [.untrusted: 0.5, .user: 1, .app: 1]
-    public static let maxEmitters: [LoomTrust: Int] = [.untrusted: 8, .user: 64, .app: 256]
+    public static let maxVoices: [LoomTrust: Int] = limitsByTrust { $0.voices }
+    public static let maxVolume: [LoomTrust: Float] = limitsByTrust { $0.volume }
+    public static let maxEmitters: [LoomTrust: Int] = limitsByTrust { $0.emitters }
     public static let maxPerSound = 16
+
+    private static func limitsByTrust<Limit>(_ limit: (LoomAudioTrustLimits) -> Limit) -> [LoomTrust: Limit] {
+        Dictionary(uniqueKeysWithValues: LoomTrust.allCases.map { ($0, limit(LoomAudioTrustLimits($0))) })
+    }
+
+    static func watchMemoryPressure() { _ = memoryPressure }
 
     public static func install() {
         guard !installed else { return }
@@ -72,16 +84,6 @@ public final class LoomAudioPlugin: LoomViewPlugin {
         var pitch: Float
     }
 
-    struct Config {
-        var music = ""
-        var musicSet = false
-        var loopMusic = true
-        var crossfade = 1.0
-        var paused = false
-        var listener = ""
-        var rangeSet = false
-    }
-
     public static func applies(to document: Document) -> Bool {
         document.functions.contains { $0.hasPrefix("audio.") } || document.nodes.contains { n in n.props.contains { $0.key == .sound || $0.key == .audio } }
     }
@@ -89,11 +91,12 @@ public final class LoomAudioPlugin: LoomViewPlugin {
     weak var view: LoomView?
     public let session: LoomAudioSession
     let trust: LoomTrust
+    let limits: LoomAudioTrustLimits
     let hasSoundProps: Bool
     let hasAudioProps: Bool
     var configValue: Value = .null
-    var config = Config()
-    var overrides: [String: Float] = [:]
+    var config: LoomAudioConfiguration
+    var overrides = LoomAudioVolumes()
     var emitters: [ObjectIdentifier: Emitter] = [:]
     var renderPass = 0
     var spatial: [LoomSpatialAudioSource] = []
@@ -112,15 +115,18 @@ public final class LoomAudioPlugin: LoomViewPlugin {
     init(view: LoomView, engine: LoomAudioEngine = .shared) {
         self.view = view
         trust = view.trust
+        limits = LoomAudioTrustLimits(trust)
+        config = LoomAudioConfiguration(.null, limits: limits)
         session = LoomAudioSession(engine: engine)
         let doc = view.runtime.document
         hasSoundProps = doc.nodes.contains { n in n.props.contains { $0.key == .sound } }
         hasAudioProps = doc.nodes.contains { n in n.props.contains { $0.key == .audio } }
         var s = session.settings
-        s.maxVoices = LoomAudio.maxVoices[trust] ?? 4
-        s.maxVolume = LoomAudio.maxVolume[trust] ?? 0.5
-        s.allowsMusic = trust != .untrusted
+        s.maxVoices = limits.voices
+        s.maxVolume = limits.volume
+        s.allowsMusic = limits.allowsMusic
         session.update(settings: s)
+        LoomAudio.watchMemoryPressure()
         session.position = { [weak self] object in
             guard let self, let e = object as? Element else { return nil }
             return self.position(of: e)
@@ -164,11 +170,6 @@ public final class LoomAudioPlugin: LoomViewPlugin {
 
     public var renderOrder: Int { 1000 }
 
-    public func transform(for element: Element) -> CATransform3D? { nil }
-    public func mouseDown(_ view: LoomView, at point: CGPoint, event: NSEvent) -> Bool { false }
-    public func mouseDragged(_ view: LoomView, at point: CGPoint) -> Bool { false }
-    public func mouseUp(_ view: LoomView, at point: CGPoint) -> Bool { false }
-
     var allowed: Bool {
         guard !LoomAudio.muted else { return false }
         if let source = view?.sounds { return source.audioAllowed }
@@ -198,7 +199,7 @@ public final class LoomAudioPlugin: LoomViewPlugin {
         } else {
             listenerElement = nil
         }
-        if !config.rangeSet {
+        if config.range == nil {
             let frame = configElement.map { view.absoluteFrame($0) } ?? view.bounds
             var s = session.settings
             s.range = spatial3D != nil ? 0 : Float(max(frame.width, frame.height))
@@ -212,34 +213,16 @@ public final class LoomAudioPlugin: LoomViewPlugin {
 
     func applyConfig(_ value: Value) {
         configValue = value
-        let r: LoomRecord? = { if case let .record(r) = value { return r }; return nil }()
-        func num(_ k: String) -> Float? { r?[k]?.asFiniteFloat }
+        let previous = config
+        config = LoomAudioConfiguration(value, limits: limits)
         var s = session.settings
-        s.master = clamp(num("volume") ?? 1, 0, 1) * (overrides["master"] ?? 1)
-        s.music = clamp(num("musicVolume") ?? 1, 0, 1) * (overrides["music"] ?? 1)
-        s.effects = clamp(num("effectsVolume") ?? 1, 0, 1) * (overrides["effects"] ?? 1)
-        let trustMax = LoomAudio.maxVoices[trust] ?? 4
-        s.maxVoices = Int(max(1, min(Float(trustMax), num("voices") ?? Float(trustMax))))
-        if let range = num("range") {
-            s.range = max(0, range)
-            config.rangeSet = true
-        } else {
-            config.rangeSet = false
-        }
-        s.rolloff = clamp(num("rolloff") ?? 1, 0, 8)
-        s.hrtf = r?["spatial"]?.asString == "hrtf"
+        s.apply(config.volumes.scaled(by: overrides))
+        s.maxVoices = config.voices
+        if let range = config.range { s.range = range }
+        s.rolloff = config.rolloff
+        s.hrtf = config.hrtf
         session.update(settings: s)
-        config.paused = r?["paused"]?.isTruthy ?? false
-        config.listener = r?["listener"]?.asString ?? ""
-        config.crossfade = Double(clamp(num("crossfade") ?? 1, 0, 30))
-        let loopMusic = r?["loopMusic"].map { $0.isTruthy } ?? true
-        let loopChanged = loopMusic != config.loopMusic
-        config.loopMusic = loopMusic
-        let music = r?["music"]?.asString ?? ""
-        let musicChanged = !config.musicSet || music != config.music
-        config.music = music
-        config.musicSet = r?["music"] != nil
-        if config.musicSet, musicChanged, music != declaredMusic {
+        if let music = config.music, music != previous.music, music != declaredMusic {
             declaredMusic = music
             if music.isEmpty {
                 session.stopMusic(fade: config.crossfade)
@@ -251,14 +234,14 @@ public final class LoomAudioPlugin: LoomViewPlugin {
                     self.schedule()
                 }
             }
-        } else if loopChanged, config.musicSet, music == declaredMusic {
-            session.setMusicLoop(loopMusic)
+        } else if config.loopMusic != previous.loopMusic, config.music == declaredMusic {
+            session.setMusicLoop(config.loopMusic)
             schedule()
         }
     }
 
     func syncEmitters(_ elements: [Element]) {
-        let limit = LoomAudio.maxEmitters[trust] ?? 8
+        let limit = limits.emitters
         var count = 0
         for e in elements {
             guard count < limit, case let .record(r) = e.style.sound else { continue }
@@ -328,9 +311,11 @@ public final class LoomAudioPlugin: LoomViewPlugin {
     func load(_ name: String, key: String = "", volume: Float, pitch: Float, _ play: @escaping (LoomAudioClip, Loading) -> Void) {
         nextLoading += 1
         let ticket = nextLoading
+        let oneShotRequestedAt = key.isEmpty ? session.engine.now : nil
         loading[ticket] = Loading(key: key, name: name, volume: volume, pitch: pitch)
         resolve(name) { [weak self] clip in
             guard let self, let wanted = self.loading.removeValue(forKey: ticket), let clip else { return }
+            if let oneShotRequestedAt, self.session.engine.now - oneShotRequestedAt >= 0.35 { return }
             play(clip, wanted)
             self.schedule()
         }
@@ -361,11 +346,9 @@ public final class LoomAudioPlugin: LoomViewPlugin {
 
     func playEmitterOnce(_ e: Element, _ r: LoomRecord, name: String) {
         let o = voiceOptions(e, r)
-        let requested = session.engine.now
         load(name, volume: o.volume, pitch: o.pitch) { [weak self, weak e] clip, _ in
-            guard let self, self.session.engine.now - requested < 0.35 else { return }
-            self.session.play(clip, volume: o.volume, pan: o.pan, pitch: o.pitch, limit: o.limit,
-                              element: o.spatial ? e : nil, spatial3D: o.is3D && e != nil, range: o.range, pitched: o.pitched)
+            self?.session.play(clip, volume: o.volume, pan: o.pan, pitch: o.pitch, limit: o.limit,
+                               element: o.spatial ? e : nil, spatial3D: o.is3D && e != nil, range: o.range, pitched: o.pitched)
         }
     }
 
@@ -471,10 +454,8 @@ public final class LoomAudioPlugin: LoomViewPlugin {
         switch name {
         case "audio.play":
             let vol = args.finiteFloat(at: 1) ?? 1, pan = args.finiteFloat(at: 2) ?? 0, pitch = args.finiteFloat(at: 3) ?? 1
-            let requested = session.engine.now
             load(text(0), volume: vol, pitch: pitch) { [weak self] clip, _ in
-                guard let self, self.session.engine.now - requested < 0.35 else { return }
-                self.session.play(clip, volume: vol, pan: pan, pitch: pitch, limit: 4)
+                self?.session.play(clip, volume: vol, pan: pan, pitch: pitch, limit: 4)
             }
         case "audio.playAt":
             guard args.count > 1, case let .list(items) = args[1], items.count >= 2 else { return }
@@ -527,12 +508,10 @@ public final class LoomAudioPlugin: LoomViewPlugin {
             session.stopMusic(fade: Double(clamp(args.finiteFloat(at: 0) ?? 1, 0, 30)))
             schedule()
         case "audio.volume":
-            let bus = text(0)
-            guard ["master", "music", "effects"].contains(bus), let v = args.finiteFloat(at: 1) else { return }
-            overrides[bus] = clamp(v, 0, 1)
-            let saved = configValue
-            configValue = .null
-            applyConfigVolumes(saved)
+            guard let volume = args.finiteFloat(at: 1), overrides.set(text(0), to: volume) else { return }
+            var s = session.settings
+            s.apply(config.volumes.scaled(by: overrides))
+            session.update(settings: s)
         case "audio.pause":
             session.setUserPaused(true)
         case "audio.resume":
@@ -551,17 +530,6 @@ public final class LoomAudioPlugin: LoomViewPlugin {
         default:
             break
         }
-    }
-
-    func applyConfigVolumes(_ value: Value) {
-        configValue = value
-        let r: LoomRecord? = { if case let .record(r) = value { return r }; return nil }()
-        func num(_ k: String) -> Float { r?[k]?.asFiniteFloat ?? 1 }
-        var s = session.settings
-        s.master = clamp(num("volume"), 0, 1) * (overrides["master"] ?? 1)
-        s.music = clamp(num("musicVolume"), 0, 1) * (overrides["music"] ?? 1)
-        s.effects = clamp(num("effectsVolume"), 0, 1) * (overrides["effects"] ?? 1)
-        session.update(settings: s)
     }
 
     public func query(_ name: String, _ args: [Value]) -> Value {
@@ -589,5 +557,13 @@ public final class LoomAudioPlugin: LoomViewPlugin {
         default:
             return .null
         }
+    }
+}
+
+extension LoomAudioSession.Settings {
+    mutating func apply(_ volumes: LoomAudioVolumes) {
+        master = volumes.master
+        music = volumes.music
+        effects = volumes.effects
     }
 }

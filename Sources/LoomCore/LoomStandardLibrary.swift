@@ -1,10 +1,4 @@
 import Foundation
-#if canImport(QuartzCore)
-import QuartzCore
-#endif
-#if canImport(AppKit)
-import AppKit
-#endif
 
 public enum LoomStandardLibrary {
     public static let format = LoomLibrary(name: "format", summary: "Formatting numbers, sizes, durations and the names of languages, regions and scripts. Pure and available to every document.", functions: [
@@ -48,7 +42,7 @@ public enum LoomStandardLibrary {
         LoomFunction("frame", ["maxFps", "restart", "running", "exact"], parameterTypes: ["number", "any", "bool", "bool"], optional: 4, kind: .source, returnType: "number", example: "state ms = 0 from time.frame()", summary: "Milliseconds of visible time since it started, once per display frame: state ms = 0 from time.frame(). It runs only while the view is on screen (not hidden, occluded or minimised) and pauses otherwise; maxFps caps the rate (0 = the display's; untrusted documents at most 30). restart and running work as in tick. exact: true gives fractional milliseconds instead of whole ones, for motion computed in the document. Prefer keyframes and animation: they cost no main-thread time."),
         LoomFunction("sleep", ["ms"], parameterTypes: ["number"], kind: .async, returnType: "bool", example: "await time.sleep(500)", summary: "Suspends an action for ms milliseconds (clamped to 0…3600000) and resolves to true. Cancelled immediately when the screen closes or the await times out."),
         LoomFunction("cancelAwaits", kind: .action, example: "time.cancelAwaits()", summary: "Cancels all suspended actions in the current runtime."),
-        LoomFunction("media", access: .app, returnType: "number", example: "state since = 0\non appear() { since = time.media() }", summary: "The media clock in seconds (CACurrentMediaTime), the one keyframes(since:) reads."),
+        LoomFunction("media", access: .app, returnType: "number", example: "state since = 0\non appear() { since = time.media() }", summary: "Monotonic time in seconds on the same clock as keyframes(since:)."),
         LoomFunction("tzOffset", ["timestamp"], parameterTypes: ["number"], optional: 1, returnType: "int", example: "time.tzOffset()", summary: "Local time zone offset from UTC in seconds at the given epoch timestamp (default now)."),
         LoomFunction("dateParts", ["timestamp", "utc"], parameterTypes: ["number", "bool"], optional: 1, returnType: "record?", example: "time.dateParts(now)", summary: "Calendar components { year, month, day, hour, minute, second, weekday, tzOffset } in local time or UTC."),
         LoomFunction("dayStart", ["year", "month", "day"], parameterTypes: ["int", "int", "int"], returnType: "int?", example: "time.dayStart(2026, 2, 1)", summary: "The Unix time at which a Gregorian calendar day starts in local time (the first valid instant when a time-zone change skips midnight), or nil for a day that does not exist, such as February 30."),
@@ -246,14 +240,9 @@ public enum LoomStandardLibrary {
 
     public static var reduceMotionOverride: Bool?
 
-    static var reduceMotion: Bool {
-        if let o = reduceMotionOverride { return o }
-        #if canImport(AppKit)
-        return NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        #else
-        return false
-        #endif
-    }
+    package static var reduceMotionSource: (current: () -> Bool, observe: (@escaping () -> Void) -> () -> Void)?
+
+    public static var reduceMotion: Bool { reduceMotionOverride ?? reduceMotionSource?.current() ?? false }
 
     static let minimumTickMs = 33.0
     static var clockFactory: ((Double, Bool, @escaping () -> Bool) -> () -> Void)?
@@ -445,7 +434,7 @@ public enum LoomStandardLibrary {
     private static func formatNumber(_ value: Int64) -> String {
         formatLock.lock()
         defer { formatLock.unlock() }
-        return grouping.string(from: NSNumber(value: value)) ?? String(value)
+        return grouping.string(from: LoomFormatters.exactNumber(value)) ?? String(value)
     }
 
     private static func localDayStart(year: Int, month: Int, day: Int) -> Int? {
@@ -661,11 +650,12 @@ public enum LoomStandardLibrary {
             let resume = resumes(args, call, restartIndex: 2)
             var count = resume ? max(0, call.current.asInt ?? 0) : 0
             if !resume { emit(.int(0)) }
-            guard running, limit == 0 || count < limit else { return {} }
+            let cap = limit > 0 ? limit : Int.max
+            guard running, count < cap else { return {} }
             return clock(intervalMs: args.first?.asDouble ?? 1000, aligned: false) {
                 count += 1
                 emit(.int(count))
-                return limit == 0 || count < limit
+                return count < cap
             }
         }
         l.implement("motion.springRemaining") { args in
@@ -729,15 +719,7 @@ public enum LoomStandardLibrary {
         }
         l.implementSource("motion.reduced") { _, _, emit in
             emit(.bool(reduceMotion))
-            #if canImport(AppKit)
-            let center = NSWorkspace.shared.notificationCenter
-            let token = center.addObserver(forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil, queue: .main) { _ in
-                emit(.bool(reduceMotion))
-            }
-            return { center.removeObserver(token) }
-            #else
-            return {}
-            #endif
+            return reduceMotionSource?.observe { emit(.bool(reduceMotion)) } ?? {}
         }
         l.implementSource("time.now") { args, _, emit in
             emit(.double(Date().timeIntervalSince1970))
@@ -748,11 +730,7 @@ public enum LoomStandardLibrary {
             }
         }
         l.implementAction("time.cancelAwaits") { _, call in call.cancelPendingAwaits() }
-        #if canImport(QuartzCore)
-        l.implement("time.media") { _ in .double(CACurrentMediaTime()) }
-        #else
-        l.implement("time.media") { _ in .double(Double(LoomTraceClock.uptimeNanoseconds()) / 1_000_000_000) }
-        #endif
+        l.implement("time.media") { _ in .double(LoomTraceClock.uptime()) }
         l.implement("time.tzOffset") { args in
             let at = date(args) ?? Date()
             return .int(TimeZone.current.secondsFromGMT(for: at))
@@ -780,14 +758,15 @@ public enum LoomStandardLibrary {
         l.implementSource("time.frame") { args, call, emit in
             let running = args.count > 2 ? args[2].isTruthy : true
             let resume = resumes(args, call, restartIndex: 1)
-            var elapsed = resume ? max(0, call.current.asDouble ?? 0) : 0
+            var elapsed = resume ? max(0, call.current.asFiniteDouble ?? 0) : 0
             if !resume { emit(.int(0)) }
             let exact = args.count > 3 ? args[3].isTruthy : false
             guard running, let driver = call.origin as? LoomFrameDriver else { return {} }
             return driver.loomFrames(maxFps: args.first?.asDouble ?? 0) { dt in
                 guard dt > 0 else { return }
                 elapsed += min(dt, 0.25) * 1000
-                emit(exact ? .double(elapsed) : .int(Int(elapsed.rounded())))
+                let rounded = elapsed.rounded()
+                emit(exact ? .double(elapsed) : .int(rounded < Double(Int.max) ? Int(rounded) : Int.max))
             }
         }
         l.implement("format.dateTime") { args in

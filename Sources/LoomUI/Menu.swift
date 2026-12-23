@@ -1,6 +1,8 @@
 import AppKit
-import QuartzCore
+import LoomGeometry
 import LoomCore
+@_exported import struct LoomCore.LoomMenuEntry
+@_exported import enum LoomCore.LoomMenuNavigation
 
 public final class LoomMenuShadowLayer: CALayer {
     static let inset: CGFloat = 40
@@ -56,63 +58,16 @@ public final class LoomMenuShadowLayer: CALayer {
     }
 }
 
-struct LoomMenuBubbleSpring {
-    let omega: Double
-    let damping: Double
-
-    static let open = LoomMenuBubbleSpring(omega: 24.5, damping: 0.84)
-
-    func remaining(at time: Double) -> CGFloat {
-        if damping < 1 {
-            let dampedOmega = omega * (1 - damping * damping).squareRoot()
-            return CGFloat(exp(-damping * omega * time) * (cos(dampedOmega * time) + damping * omega / dampedOmega * sin(dampedOmega * time)))
-        }
-        return CGFloat((1 + omega * time) * exp(-omega * time))
-    }
-
-    var settlingTime: Double {
-        let step = 1.0 / 120.0
-        let maximum = 0.7
-        var time = maximum
-        while time > 0, abs(remaining(at: time)) <= 0.002 {
-            time -= step
-        }
-        return min(maximum, max(0.2, time + step))
-    }
-}
-
-private func loomMenuSmoothstep(_ edge0: CGFloat, _ edge1: CGFloat, _ x: CGFloat) -> CGFloat {
-    guard edge1 > edge0 else { return x < edge0 ? 0 : 1 }
-    let t = max(0, min(1, (x - edge0) / (edge1 - edge0)))
-    return t * t * (3 - 2 * t)
-}
-
 public struct LoomMenuMotion: Equatable {
     public var show: Double?
     public var hide: Double?
 
-    fileprivate let samples: [[Double]]
-    fileprivate let band: Double
+    fileprivate let reveal: LoomMenuReveal
 
     public init(show: Double?, hide: Double?, reveal: Value? = nil) {
         self.show = show.map { max(0, $0) }
         self.hide = hide.map { max(0, $0) }
-        if case let .record(plan)? = reveal, case let .list(frames)? = plan["frames"], (2...120).contains(frames.count),
-           let height = plan["band"]?.asFiniteDouble, (0...1).contains(height) {
-            let values = frames.compactMap { frame -> [Double]? in
-                guard case let .list(row) = frame, row.count == 4 else { return nil }
-                let numbers = row.compactMap(\.asFiniteDouble)
-                guard numbers.count == 4, numbers.allSatisfy({ (0...1).contains($0) }) else { return nil }
-                return numbers
-            }
-            if values.count == frames.count, values.last == [1, 1, 1, 1] {
-                samples = values
-                band = height
-                return
-            }
-        }
-        samples = []
-        band = 0
+        self.reveal = LoomMenuReveal(reveal)
     }
 }
 
@@ -329,8 +284,8 @@ public final class LoomMenuPanel: LoomPresentationSlot {
 
     public func animateAppearance(anchor: NSPoint, fromScale: CGFloat = LoomMenuPanel.appearScale) {
         guard let selfLayer = layer else { return }
-        let duration = LoomMenuPanel.bubbleDuration
-        let openness = LoomMenuPanel.bubbleOpenness
+        let duration = LoomMenuBubble.duration
+        let openness = LoomMenuBubble.openness
         let count = openness.count
         let restingRadius = selfLayer.cornerRadius
         let pillRadius = max(restingRadius, floor(min(frame.width, frame.height) / 2))
@@ -352,7 +307,7 @@ public final class LoomMenuPanel: LoomPresentationSlot {
         transforms.reserveCapacity(count)
         opacities.reserveCapacity(count)
         radii.reserveCapacity(count)
-        let local = LoomMenuPanel.appearanceOrigin(anchor: anchor, bounds: bounds, anchorPoint: selfLayer.anchorPoint, flipped: view.superview?.isFlipped ?? selfLayer.isGeometryFlipped)
+        let local = LoomMenuPlacement.appearanceOrigin(anchor: anchor, bounds: bounds, anchorPoint: selfLayer.anchorPoint, flipped: view.superview?.isFlipped ?? selfLayer.isGeometryFlipped)
         for index in 0 ..< count {
             let fraction = Double(index) / Double(count - 1)
             let openness = openness[index]
@@ -363,7 +318,7 @@ public final class LoomMenuPanel: LoomPresentationSlot {
             transform = CATransform3DTranslate(transform, -local.x, -local.y, 0)
             keyTimes.append(NSNumber(value: fraction))
             transforms.append(NSValue(caTransform3D: transform))
-            opacities.append(NSNumber(value: Double(loomMenuSmoothstep(0, 0.35, openness))))
+            opacities.append(NSNumber(value: Double(LoomMenuBubble.opacity(openness))))
             radii.append(NSNumber(value: Double(pillRadius + (restingRadius - pillRadius) * openness)))
         }
         selfLayer.add(LoomMenuPanel.keyframe("transform", transforms, keyTimes, duration), forKey: "bubbleScale")
@@ -382,12 +337,6 @@ public final class LoomMenuPanel: LoomPresentationSlot {
         }
     }
 
-    static func appearanceOrigin(anchor: NSPoint, bounds: CGRect, anchorPoint: CGPoint, flipped: Bool) -> NSPoint {
-        let x = min(max(anchor.x, 0), bounds.width)
-        let y = min(max(flipped ? bounds.height - anchor.y : anchor.y, 0), bounds.height)
-        return NSPoint(x: x - bounds.width * anchorPoint.x, y: y - bounds.height * anchorPoint.y)
-    }
-
     public func animateUnfold(anchor: NSPoint, duration: Double) {
         guard let selfLayer = layer, duration > 0 else { return }
         let shape = backdropRect ?? bounds
@@ -395,19 +344,16 @@ public final class LoomMenuPanel: LoomPresentationSlot {
         let pointer = NSPoint(x: anchor.x, y: bounds.height - anchor.y)
         let leading = pointer.x <= shape.midX
         let upper = pointer.y <= shape.midY
-        let samples = LoomMenuPanel.motion?.samples ?? []
-        let count = samples.isEmpty ? max(2, Int(ceil(duration * 120)) + 1) : samples.count
+        let reveal = LoomMenuPanel.motion?.reveal ?? LoomMenuReveal(nil)
+        let count = reveal.frameCount(duration: duration)
         var keyTimes: [NSNumber] = []
         var rects: [CGRect] = []
         var opacities: [Any] = []
         for index in 0 ..< count {
-            let fraction = Double(index) / Double(count - 1)
-            let sample = samples.isEmpty ? nil : samples[index]
-            let width = shape.width * CGFloat(sample?[0] ?? (0.5 + 0.5 * LoomMenuPanel.unfold(fraction, within: 0.6)))
-            let height = shape.height * CGFloat(sample?[1] ?? (0.3 + 0.7 * LoomMenuPanel.unfold(fraction, within: 0.9)))
-            rects.append(CGRect(x: leading ? shape.minX : shape.maxX - width, y: upper ? shape.minY : shape.maxY - height, width: width, height: height))
-            opacities.append(NSNumber(value: sample?[2] ?? LoomMenuPanel.unfold(fraction, within: 0.3)))
-            keyTimes.append(NSNumber(value: fraction))
+            let frame = reveal.frame(at: index, count: count, shape: shape, leading: leading, upper: upper)
+            rects.append(frame.rect)
+            opacities.append(NSNumber(value: frame.opacity))
+            keyTimes.append(NSNumber(value: frame.fraction))
         }
         let views: [NSView] = [fill, content, effect is NSVisualEffectView ? effect : nil].compactMap { $0 }
         var targets: [(layer: CALayer, size: CGSize, local: (CGRect) -> CGRect)] = views.compactMap { view in
@@ -423,12 +369,19 @@ public final class LoomMenuPanel: LoomPresentationSlot {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         var veil: CAGradientLayer?
-        if !samples.isEmpty, let band = LoomMenuPanel.motion?.band, band > 0, let color = fill.layer?.backgroundColor {
+        if reveal.band > 0, let color = fill.layer?.backgroundColor {
             let gradient = CAGradientLayer()
             gradient.frame = shape
             gradient.colors = [color.copy(alpha: 0) ?? color, color]
-            let points = samples.map { row in NSValue(point: CGPoint(x: 0.5, y: upper ? row[3] : 1 - row[3])) }
-            let ends = samples.map { row in NSValue(point: CGPoint(x: 0.5, y: upper ? row[3] + band : 1 - row[3] - band)) }
+            var points: [NSValue] = []
+            var ends: [NSValue] = []
+            points.reserveCapacity(count)
+            ends.reserveCapacity(count)
+            for index in 0 ..< count {
+                let fade = reveal.fade(at: index, upper: upper)
+                points.append(NSValue(point: fade.start))
+                ends.append(NSValue(point: fade.end))
+            }
             gradient.startPoint = points[count - 1].pointValue
             gradient.endPoint = ends[count - 1].pointValue
             gradient.add(LoomMenuPanel.keyframe("startPoint", points, keyTimes, duration), forKey: "unfoldFade")
@@ -464,9 +417,7 @@ public final class LoomMenuPanel: LoomPresentationSlot {
     }
 
     public static func unfold(_ fraction: Double, within share: Double) -> Double {
-        guard fraction < share else { return 1 }
-        let t = fraction / share - 1
-        return (1 - t * t).squareRoot()
+        LoomMenuReveal.unfold(fraction, within: share)
     }
 
     public func animateShow(anchor: NSPoint, fromScale: CGFloat = LoomMenuPanel.appearScale) {
@@ -476,17 +427,6 @@ public final class LoomMenuPanel: LoomPresentationSlot {
             animateAppearance(anchor: anchor, fromScale: fromScale)
         }
     }
-
-    static let bubbleDuration = LoomMenuBubbleSpring.open.settlingTime
-
-    static let bubbleOpenness: [CGFloat] = {
-        let spring = LoomMenuBubbleSpring.open
-        let duration = bubbleDuration
-        let count = max(2, Int(ceil(duration * 120)) + 1)
-        return (0 ..< count).map { index in
-            index == count - 1 ? 1 : 1 - spring.remaining(at: Double(index) / Double(count - 1) * duration)
-        }
-    }()
 
     fileprivate static func keyframe(_ keyPath: String, _ values: [Any], _ keyTimes: [NSNumber], _ duration: Double) -> CAKeyframeAnimation {
         let animation = CAKeyframeAnimation(keyPath: keyPath)
@@ -501,7 +441,7 @@ public final class LoomMenuPanel: LoomPresentationSlot {
 }
 
 public final class LoomMenuSurface {
-    public static let inset: CGFloat = 20
+    public static let inset = LoomMenuPlacement.inset
     public let panel: LoomMenuPanel
     let slot = LoomLayerSlot(interactive: true)
 
@@ -548,144 +488,60 @@ public enum LoomMenuLayout {
 
     public static func measure(_ view: LoomView, maxHeight: CGFloat, screenHeight: CGFloat, entries: [LoomMenuEntry] = []) -> CGSize {
         let natural = naturalSize(view)
-        let limit = entries.reduce(min(maxHeight, screenHeight - 200)) { limit, entry in
-            guard let cap = entry.menuHeightLimit, cap > 0 else { return limit }
-            return min(limit, cap)
+        let sizing = LoomMenuSizing(natural: natural, minWidth: minWidth, maxHeight: maxHeight, screenHeight: screenHeight, entries: entries)
+        if let scrolls = view.runtime.value(of: "scrolls"), scrolls.isTruthy != sizing.scrolls {
+            view.runtime.set("scrolls", .bool(sizing.scrolls))
         }
-        if let scrolls = view.runtime.value(of: "scrolls"), scrolls.isTruthy != (natural.height > limit) {
-            view.runtime.set("scrolls", .bool(natural.height > limit))
-        }
-        let size = CGSize(width: max(minWidth, natural.width), height: min(natural.height, limit))
+        let size = sizing.size
         view.frame = NSRect(origin: .zero, size: size)
         view.updateNow()
         return size
     }
 }
 
-public struct LoomMenuEntry {
-    public var title: String
-    public var enabled: Bool
-    public var separator: Bool
-    public var key: String
-    public var submenu: [LoomMenuEntry]
-    public var data: Value
-    public var menuHeightLimit: CGFloat?
-    public var hovers: Bool
-    public var source: AnyObject?
-    public var inert = false
-    public var picksWithSubmenu = false
-    public var loadSubmenu: ((@escaping ([LoomMenuEntry]) -> Void) -> Void)?
-
-    public init(title: String, enabled: Bool = true, separator: Bool = false, key: String = "", submenu: [LoomMenuEntry] = [], data: Value = .null, hovers: Bool = false, source: AnyObject? = nil, loadSubmenu: ((@escaping ([LoomMenuEntry]) -> Void) -> Void)? = nil) {
-        self.title = title
-        self.enabled = enabled
-        self.separator = separator
-        self.key = key
-        self.submenu = submenu
-        self.data = data
-        self.hovers = hovers
-        self.source = source
-        self.loadSubmenu = loadSubmenu
+private extension LoomMenuNavigation.ReturnKey {
+    init(_ flags: NSEvent.ModifierFlags) {
+        self.init(control: flags.contains(.control), option: flags.contains(.option),
+                  shift: flags.contains(.shift), command: flags.contains(.command))
     }
 
-    public var selectable: Bool { !separator && !inert }
-
-    public var hasSubmenu: Bool { !submenu.isEmpty || loadSubmenu != nil }
-
-    func opensSubmenu(titled title: String, from source: AnyObject?) -> Bool {
-        hasSubmenu && self.source === source && (source != nil || self.title == title)
-    }
-
-    public var searchable: String {
-        String(String.UnicodeScalarView(title.lowercased().unicodeScalars.filter { !$0.properties.isEmojiPresentation })).trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    public static func purify(_ entries: [LoomMenuEntry]) -> [LoomMenuEntry] {
-        var result: [LoomMenuEntry] = []
-        result.reserveCapacity(entries.count)
-        for entry in entries {
-            if entry.separator, result.last?.separator ?? true { continue }
-            result.append(entry)
-        }
-        if result.last?.separator == true { result.removeLast() }
-        return result
+    init?(_ event: NSEvent) {
+        guard event.type == .keyDown, event.keyCode == 36 || event.keyCode == 76 else { return nil }
+        self.init(event.modifierFlags)
     }
 }
 
-public enum LoomMenuNavigation {
-    public static func next(_ entries: [LoomMenuEntry], from selected: Int?) -> Int? {
-        step(entries, from: selected, forward: true, wrap: false)
-    }
-
-    public static func previous(_ entries: [LoomMenuEntry], from selected: Int?) -> Int? {
-        step(entries, from: selected, forward: false, wrap: false)
-    }
-
-    static func step(_ entries: [LoomMenuEntry], from selected: Int?, forward: Bool, wrap: Bool) -> Int? {
-        var index = selected ?? (forward ? -1 : entries.count)
-        for _ in entries.indices {
-            index += forward ? 1 : -1
-            if !entries.indices.contains(index) {
-                guard wrap else { return selected }
-                index = forward ? 0 : entries.count - 1
-            }
-            if entries[index].selectable && (!wrap || entries[index].enabled) { return index }
-        }
-        return nil
-    }
-
-    public static func search(_ entries: [LoomMenuEntry], query: String, enabledOnly: Bool = false) -> Int? {
-        let query = query.lowercased()
-        return entries.firstIndex(where: { $0.selectable && (!enabledOnly || $0.enabled) && $0.searchable.hasPrefix(query) })
-    }
-
-    public static func keyEquivalent(_ entries: [LoomMenuEntry], key: String) -> Int? {
-        entries.lastIndex(where: { $0.selectable && $0.key == key })
-    }
-
+extension LoomMenuNavigation {
     public static func returnKeyEquivalent(key: String, modifiers: NSEvent.ModifierFlags) -> String? {
-        guard key == "\r" || key == "\u{3}" else { return nil }
-        var result = ""
-        for (flag, symbol): (NSEvent.ModifierFlags, String) in [(.control, "⌃"), (.option, "⌥"), (.shift, "⇧"), (.command, "⌘")] {
-            if modifiers.contains(flag) { result += symbol }
-        }
-        return result + (key == "\r" ? "↩" : "⌤")
+        ReturnKey(modifiers).label(for: key)
     }
 
     static func returnKeyEquivalent(_ entries: [LoomMenuEntry], for event: NSEvent) -> Int? {
-        guard event.type == .keyDown, event.keyCode == 36 || event.keyCode == 76,
-              let key = returnKeyEquivalent(key: "\r", modifiers: event.modifierFlags) else { return nil }
-        return entries.firstIndex { entry in
-            entry.selectable && entry.enabled && !entry.hasSubmenu
-                && (entry.key == key || entry.key == String(key.dropLast()) + "⌤")
-        }
-    }
-
-    static func returnKeySelection(_ entries: [LoomMenuEntry], selected: Int?, event: NSEvent) -> Int? {
-        guard event.type == .keyDown, event.keyCode == 36 || event.keyCode == 76 else { return nil }
-        if let row = returnKeyEquivalent(entries, for: event) { return event.isARepeat ? nil : row }
-        guard event.modifierFlags.intersection([.command, .shift, .option, .control]).isEmpty,
-              let selected, entries.indices.contains(selected), entries[selected].selectable, entries[selected].enabled else { return nil }
-        return selected
+        ReturnKey(event)?.match(in: entries)
     }
 
     public static func keyEquivalent(for event: NSEvent) -> String? {
-        guard event.modifierFlags.contains(.command) else { return nil }
-        let character = event.characters?.lowercased() ?? ""
-        if let scalar = character.unicodeScalars.first, ("!"..."~").contains(scalar) {
-            return ["s", "c", "r", "e"].contains(character) ? "⌘" + character.uppercased() : nil
-        }
+        guard event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command else { return nil }
+        let fallback: String?
         switch event.keyCode {
-        case 1: return "⌘S"
-        case 8: return "⌘C"
-        case 15: return "⌘R"
-        case 14: return "⌘E"
-        default: return nil
+        case 1: fallback = "⌘S"
+        case 8: fallback = "⌘C"
+        case 15: fallback = "⌘R"
+        case 14: fallback = "⌘E"
+        default: fallback = nil
         }
+        return commandKey(characters: event.characters ?? "", fallback: fallback)
     }
 
     public static func typed(_ event: NSEvent) -> String {
-        (event.characters ?? "").trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+        typed(event.characters ?? "")
+    }
+}
+
+extension LoomMenuKeyPress {
+    init(_ event: NSEvent) {
+        self.init(key: LoomView.keyName(event), characters: event.characters ?? "", command: event.modifierFlags.contains(.command), isRepeat: event.isARepeat,
+                  returnKey: LoomMenuNavigation.ReturnKey(event), shortcut: LoomMenuNavigation.keyEquivalent(for: event))
     }
 }
 
@@ -723,12 +579,20 @@ final class LoomMenuWindow: NSPanel {
     }
 
     func finishDismissal(active: Bool = NSApp.isActive, currentMain: NSWindow? = NSApp.mainWindow, key: NSWindow? = NSApp.keyWindow) {
-        if tookMain, active, currentMain === self || currentMain?.isVisible != true {
-            if let previousMain, previousMain !== self, previousMain.isVisible, previousMain.canBecomeMain {
-                previousMain.makeMain()
-            } else if let key, key !== self, key.isVisible, key.canBecomeMain {
-                key.makeMain()
-            }
+        let candidate: (NSWindow?) -> LoomMenuWindowDismissalPolicy.Candidate? = { window in
+            window.map { .init(isSelf: $0 === self, isVisible: $0.isVisible, canBecomeMain: $0.canBecomeMain) }
+        }
+        switch LoomMenuWindowDismissalPolicy.restoration(
+            tookMain: tookMain,
+            appActive: active,
+            currentMainIsSelf: currentMain === self,
+            currentMainVisible: currentMain?.isVisible == true,
+            previousMain: candidate(previousMain),
+            keyWindow: candidate(key)
+        ) {
+        case .previousMain: previousMain?.makeMain()
+        case .keyWindow: key?.makeMain()
+        case .none: break
         }
         tookMain = false
         previousMain = nil
@@ -822,8 +686,8 @@ public final class LoomMenuPresenter {
         }
     }
 
-    public static let topPanelOverlap: CGFloat = 40
-    public static let topPanelDrop: CGFloat = 25
+    public static let topPanelOverlap = LoomMenuPlacement.topPanelOverlap
+    public static let topPanelDrop = LoomMenuPlacement.topPanelDrop
     public static let submenuDelay: Double = 0.157
     public static let submenuCancelDelay: Double = 0.1
     public static let searchReset: Double = 0.3
@@ -866,7 +730,7 @@ public final class LoomMenuPresenter {
     private var tick: Timer?
     private var interacted = false
     private var keyboardRevision = 0
-    private var query = ""
+    private var keyboard: LoomMenuKeyboard
     private var queryTimer: Timer?
     private var entriesRevision = 0
     private var hoverCloseTimer: Timer?
@@ -883,6 +747,7 @@ public final class LoomMenuPresenter {
     public init(entries: [LoomMenuEntry], style: Style, appearMode: AppearMode = .click, maxHeight: CGFloat? = nil, makeContent: @escaping (Value) -> LoomView) {
         self.entries = LoomMenuEntry.purify(entries)
         self.style = style
+        self.keyboard = LoomMenuKeyboard(submenus: style.keyboardSubmenus)
         self.appearMode = appearMode
         self.maxHeight = maxHeight ?? appearMode.maxHeight
         self.makeContent = makeContent
@@ -916,9 +781,7 @@ public final class LoomMenuPresenter {
             level.content.reload(context: context, document: document)
             guard let screen = level.window.screen ?? parentWindow?.screen else { continue }
             let size = LoomMenuLayout.measure(level.content, maxHeight: maxHeight, screenHeight: screen.visibleFrame.height, entries: level.entries)
-            let inset = LoomMenuSurface.inset
-            let old = level.frame
-            let frame = NSRect(x: old.minX, y: old.maxY - size.height - inset * 2, width: size.width + inset * 2, height: size.height + inset * 2)
+            let frame = LoomMenuPlacement.resizedFrame(level.frame, content: size)
             level.frame = adjust(frame, parent: index == 0 ? nil : levels[index - 1])
             NSAccessibility.post(element: level.content, notification: .layoutChanged)
         }
@@ -933,24 +796,22 @@ public final class LoomMenuPresenter {
 
     public var windows: [NSWindow] { host.map { [$0] } ?? [] }
 
-    private static var keepOpenOwner: Weak?
+    private static var keepOpen = LoomMenuKeepOpenToken<LoomMenuPresenter>()
 
     public static func keepOpenOnNextMouseUp(for view: NSView? = nil) {
-        if let owner = shown.last(where: { item in
-            guard let presenter = item.presenter, !presenter.isClosed else { return false }
+        keepOpen.arm(from: shown.compactMap(\.presenter)) { presenter in
+            guard !presenter.isClosed else { return false }
             guard let view else { return true }
             return presenter.topPanel.map { view.isDescendant(of: $0.view) } ?? false
-        }) { keepOpenOwner = owner }
+        }
     }
 
     private func consumeKeepOpen() -> Bool {
-        guard let owner = LoomMenuPresenter.keepOpenOwner, owner.presenter === self else { return false }
-        LoomMenuPresenter.keepOpenOwner = nil
-        return true
+        LoomMenuPresenter.keepOpen.consume(for: self)
     }
 
     public static func topPanelFrame(menu rect: NSRect, size: NSSize, extra: CGFloat, alignsToOuterFrame: Bool = false) -> NSRect {
-        NSRect(x: rect.maxX - size.width + topPanelOverlap - (alignsToOuterFrame ? 0 : LoomMenuSurface.inset), y: rect.maxY - topPanelDrop - extra, width: size.width, height: size.height + extra)
+        LoomMenuPlacement.topPanelFrame(menu: rect, size: size, extra: extra, alignsToOuterFrame: alignsToOuterFrame)
     }
 
     public func show(event: NSEvent, from view: NSView) {
@@ -980,29 +841,14 @@ public final class LoomMenuPresenter {
             cursor = trigger
         }
         let buttonFrame = appearMode == .hover ? view.superview.map { window.convertToScreen($0.convert(view.frame, to: nil)) } : nil
-        var rect: NSRect
-        switch appearMode {
-        case .hover:
-            if let frame = buttonFrame {
-                rect = NSRect(origin: NSPoint(x: frame.minX, y: frame.minY - 5), size: size)
-            } else {
-                rect = NSRect(origin: trigger, size: size)
-            }
-        case .click:
-            rect = NSRect(origin: trigger, size: size)
-        }
-        rect.origin = NSPoint(x: rect.origin.x - 18, y: rect.origin.y - rect.height + 20)
-        if LoomView.interfaceRightToLeft {
-            let edge = buttonFrame?.maxX ?? trigger.x
-            rect.origin.x = edge + 18 - rect.width
-        }
-        if bottomAnchor { rect.origin.y += rect.height - 40 }
-        rect = adjust(rect, parent: nil)
+        let proposed = LoomMenuPlacement.rootFrame(trigger: trigger, button: buttonFrame, size: size,
+                                                   bottomAnchor: bottomAnchor, rtl: LoomView.interfaceRightToLeft)
+        let rect = adjust(proposed, parent: nil)
         levels.append(level)
         level.frame = rect
         fitHost()
         level.window.show(asMain: level.surface.panel.backdrop == .glass, currentMain: NSApp.mainWindow)
-        let anchor = Self.menuAnchor(rect: rect, cursor: cursor, buttonFrame: anchorRect ?? buttonFrame)
+        let anchor = LoomMenuPlacement.anchor(rect: rect, cursor: cursor, button: anchorRect ?? buttonFrame)
         switch appearMode {
         case .click:
             level.surface.panel.animateShow(anchor: anchor)
@@ -1058,8 +904,8 @@ public final class LoomMenuPresenter {
             spring.duration = spring.settlingDuration
             spring.timingFunction = CAMediaTimingFunction(name: .linear)
             spring.speed = Float(spring.duration / 0.28)
-            let rawAnchor = NSPoint(x: min(max(cursor.x - frame.minX, 0), frame.width), y: frame.minY >= rect.maxY - 40 ? 0 : frame.height)
-            let anchor = LoomMenuPanel.appearanceOrigin(anchor: rawAnchor, bounds: container.bounds, anchorPoint: layer.anchorPoint, flipped: container.superview?.isFlipped ?? false)
+            let rawAnchor = LoomMenuPlacement.topPanelAnchor(menu: rect, frame: frame, cursor: cursor)
+            let anchor = LoomMenuPlacement.appearanceOrigin(anchor: rawAnchor, bounds: container.bounds, anchorPoint: layer.anchorPoint, flipped: container.superview?.isFlipped ?? false)
             func scaled(_ scale: CGFloat) -> NSValue {
                 var t = CATransform3DTranslate(CATransform3DIdentity, anchor.x, anchor.y, 0)
                 t = CATransform3DScale(t, scale, scale, 1)
@@ -1160,30 +1006,22 @@ public final class LoomMenuPresenter {
         guard !isClosed else { return }
         let entries = LoomMenuEntry.purify(entries)
         for (index, level) in levels.enumerated() where level.source === source {
-            if entries.isEmpty, index > 0 {
-                dismiss(from: index)
-                return
+            let plan = LoomMenuSubtree.update(entries: entries, previous: level.entries, index: index,
+                childRow: levels.dropFirst(index + 1).first?.parentRow, selected: level.selected, hovered: level.hovered)
+            if let start = plan.dismissFrom {
+                dismiss(from: start)
+                if start == index { return }
             }
-            if index + 1 < levels.count, let row = levels[index + 1].parentRow,
-               row >= entries.count || !entries[row].opensSubmenu(titled: level.entries[row].title, from: level.entries[row].source) {
-                dismiss(from: index + 1)
-            }
-            let gained = { (row: Int?) -> Int? in
-                guard let row, row < entries.count, entries[row].hasSubmenu, entries[row].enabled else { return nil }
-                return row < level.entries.count && level.entries[row].hasSubmenu ? nil : row
-            }
-            let gainedSelected = gained(level.selected)
-            let gainedHovered = gained(level.hovered)
             entriesRevision &+= 1
             for affected in levels.dropFirst(index) where affected.hoverTimer != nil { arm(affected, nil) }
             level.entries = entries
-            if let selected = level.selected, selected >= entries.count || !entries[selected].selectable { select(level, nil) }
-            if let hovered = level.hovered, hovered >= entries.count { hover(level, nil) }
+            if plan.clearSelection { select(level, nil) }
+            if plan.clearHover { hover(level, nil) }
             level.content.runtime.set("items", .list(entries.map { $0.data }))
             resize(level, at: index)
-            if let row = gainedSelected, level.selected == row {
+            if let row = plan.gainedSelected, level.selected == row {
                 presentSubmenu(from: level, row: row)
-            } else if let row = gainedHovered, level.submenuTimer == nil {
+            } else if let row = plan.gainedHovered, level.submenuTimer == nil {
                 level.submenuTimer = Timer.scheduledTimer(withTimeInterval: LoomMenuPresenter.submenuDelay, repeats: false) { [weak self, weak level] _ in
                     guard let self, let level, !self.isClosed, self.row(in: level, at: NSEvent.mouseLocation) == row else { return }
                     self.presentSubmenu(from: level, row: row)
@@ -1198,21 +1036,8 @@ public final class LoomMenuPresenter {
         let entries = LoomMenuEntry.purify(entries)
         guard !entries.isEmpty else { return false }
         var found = false
-        for level in levels where LoomMenuPresenter.replaceSubmenu(&level.entries, source: source, with: entries) {
+        for level in levels where LoomMenuSubtree.replaceSubmenu(&level.entries, source: source, with: entries) {
             found = true
-        }
-        return found
-    }
-
-    private static func replaceSubmenu(_ list: inout [LoomMenuEntry], source: AnyObject, with entries: [LoomMenuEntry]) -> Bool {
-        var found = false
-        for index in list.indices {
-            if list[index].source === source {
-                list[index].submenu = entries
-                found = true
-            } else if !list[index].submenu.isEmpty, replaceSubmenu(&list[index].submenu, source: source, with: entries) {
-                found = true
-            }
         }
         return found
     }
@@ -1220,9 +1045,8 @@ public final class LoomMenuPresenter {
     private func resize(_ level: Level, at index: Int) {
         guard let screen = level.window.screen ?? parentWindow?.screen else { return }
         let size = LoomMenuLayout.measure(level.content, maxHeight: maxHeight, screenHeight: screen.visibleFrame.height, entries: level.entries)
-        let inset = LoomMenuSurface.inset
         let old = level.frame
-        var frame = NSRect(x: old.minX, y: old.maxY - size.height - inset * 2, width: size.width + inset * 2, height: size.height + inset * 2)
+        var frame = LoomMenuPlacement.resizedFrame(old, content: size)
         frame = index == 0 ? keepInside(frame) : adjust(frame, parent: levels[index - 1])
         guard frame != old else { return }
         level.frame = frame
@@ -1240,21 +1064,13 @@ public final class LoomMenuPresenter {
 
     private func keepInside(_ rect: NSRect) -> NSRect {
         guard let visible = visibleBounds else { return rect }
-        var rect = rect
-        if rect.maxX > visible.maxX { rect.origin.x = visible.maxX - rect.width }
-        if rect.minX < visible.minX { rect.origin.x = visible.minX }
-        if rect.minY < visible.minY { rect.origin.y = visible.minY }
-        if rect.maxY > visible.maxY { rect.origin.y = visible.maxY - rect.height }
-        return rect
+        return LoomMenuPlacement.constrained(rect, to: visible, topPanel: false)
     }
 
     private func placedTopPanelFrame(menu rect: NSRect, panel: TopPanel) -> NSRect {
-        var frame = LoomMenuPresenter.topPanelFrame(menu: rect, size: panel.size, extra: panel.extra, alignsToOuterFrame: panel.alignsToOuterFrame)
+        let frame = LoomMenuPresenter.topPanelFrame(menu: rect, size: panel.size, extra: panel.extra, alignsToOuterFrame: panel.alignsToOuterFrame)
         guard let visible = visibleBounds else { return frame }
-        if frame.maxX > visible.maxX { frame.origin.x = visible.maxX - frame.width }
-        if frame.minX < visible.minX { frame.origin.x = visible.minX }
-        if frame.maxY > visible.maxY { frame.origin.y = visible.maxY - frame.height }
-        return frame
+        return LoomMenuPlacement.constrained(frame, to: visible, topPanel: true)
     }
 
     private func install() {
@@ -1328,85 +1144,65 @@ public final class LoomMenuPresenter {
         return host.contentView?.hitTest(event.locationInWindow)?.isDescendant(of: panelView) ?? false
     }
 
-    private func handsOffTopPanelInput(_ event: NSEvent, fromParent: Bool) -> Bool {
-        guard blocksParentInput, let topPanelWindow, let expandedWindow = topPanel?.view.window,
-              expandedWindow !== topPanelWindow else { return false }
-        if event.window === expandedWindow { return true }
-        guard fromParent else { return false }
-        switch event.type {
-        case .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp:
-            return true
-        case .keyDown:
-            return event.keyCode == 53
-        default:
-            return false
-        }
-    }
-
     func handle(_ event: NSEvent) -> NSEvent? {
         if openingPress?.consume(event) == true { return nil }
         let routedEvent = routePointerEvent(event)
         let eventWindow = routedEvent?.window
         let inMenu = eventWindow != nil && eventWindow === host
-        if let sidePanelWindow, eventWindow === sidePanelWindow { return routedEvent }
+        let isSidePanel = sidePanelWindow != nil && eventWindow === sidePanelWindow
         let isParentEvent = parentWindow != nil && eventWindow === parentWindow
-        let blockedParentEvent = blocksParentInput && isParentEvent
-        if let routedEvent, handsOffTopPanelInput(routedEvent, fromParent: blockedParentEvent) { return routedEvent }
-        switch event.type {
-        case .keyDown:
-            guard (isParentEvent && !usesWindowKeyboardRouting) || inMenu else { return event }
-            return handleKeyDown(event) || blockedParentEvent ? nil : event
-        case .leftMouseDown, .rightMouseDown, .otherMouseDown:
-            if inMenu { return event }
-            if style.consumeOutsideClick {
-                let button = event.buttonNumber
-                var release: Any?
-                release = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown, .leftMouseUp, .rightMouseUp, .otherMouseUp, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]) { next in
-                    guard next.buttonNumber == button else { return next }
-                    switch next.type {
-                    case .leftMouseDragged, .rightMouseDragged, .otherMouseDragged: return nil
-                    default:
-                        if let release { NSEvent.removeMonitor(release) }
-                        release = nil
-                        return [.leftMouseUp, .rightMouseUp, .otherMouseUp].contains(next.type) ? nil : next
-                    }
+        let expandedWindow = topPanelWindow != nil ? topPanel?.view.window : nil
+        let hasExpandedTopPanel = expandedWindow != nil && expandedWindow !== topPanelWindow
+        let kind = LoomMenuEventPolicy.EventKind(routedEvent ?? event)
+        let context = LoomMenuEventPolicy.Context(
+            appearMode: appearMode == .click ? .click : .hover,
+            consumeOutsideClick: style.consumeOutsideClick,
+            blocksParentInput: blocksParentInput,
+            usesWindowKeyboardRouting: usesWindowKeyboardRouting,
+            inMenu: inMenu,
+            isSidePanel: isSidePanel,
+            isParentEvent: isParentEvent,
+            hasRoutedEvent: routedEvent != nil,
+            hasExpandedTopPanel: hasExpandedTopPanel,
+            inExpandedTopPanel: hasExpandedTopPanel && eventWindow === expandedWindow,
+            isTopPanel: kind == .leftMouseUp && routedEvent.map(isTopPanelEvent) == true
+        )
+        switch LoomMenuEventPolicy.route(kind, context: context, interacted: &interacted, consumeKeepOpen: consumeKeepOpen) {
+        case .passThrough:
+            return routedEvent
+        case .swallow:
+            return nil
+        case let .handleKeyDown(swallowIfUnhandled):
+            return handleKeyDown(event) || swallowIfUnhandled ? nil : event
+        case .consumeOutsideDrag:
+            let button = event.buttonNumber
+            var release: Any?
+            release = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown, .leftMouseUp, .rightMouseUp, .otherMouseUp, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]) { next in
+                let decision = LoomMenuEventPolicy.outsideClickMonitor(
+                    sameButton: next.buttonNumber == button,
+                    isDrag: [.leftMouseDragged, .rightMouseDragged, .otherMouseDragged].contains(next.type),
+                    isUp: [.leftMouseUp, .rightMouseUp, .otherMouseUp].contains(next.type)
+                )
+                if decision.removesMonitor {
+                    if let release { NSEvent.removeMonitor(release) }
+                    release = nil
                 }
-                closeAll()
-                return nil
+                return decision.swallows ? nil : next
             }
-            if appearMode == .click {
-                if (event.type == .rightMouseDown && isParentEvent && !blockedParentEvent) || event.type == .otherMouseDown {
-                    close(animated: false)
-                    return blockedParentEvent ? nil : routedEvent
-                }
-                interacted = true
-            } else {
-                closeAll()
-            }
-            return blockedParentEvent ? nil : routedEvent
-        case .leftMouseUp, .rightMouseUp:
-            if event.type == .leftMouseUp, let routedEvent, isTopPanelEvent(routedEvent) {
-                if !consumeKeepOpen() {
-                    DispatchQueue.main.async { [weak self] in self?.closeAll() }
-                }
-                return routedEvent
-            }
-            if event.type == .leftMouseUp { _ = consumeKeepOpen() }
-            if inMenu { return event }
-            guard appearMode == .click else { return blockedParentEvent ? nil : routedEvent }
-            let was = interacted
-            interacted = true
-            if was {
-                closeAll()
-            }
-            return blockedParentEvent ? nil : routedEvent
-        case .mouseMoved:
-            if !inMenu { checkHover() }
-            return blockedParentEvent ? nil : routedEvent
-        case .mouseEntered, .mouseExited, .scrollWheel:
-            return blockedParentEvent ? nil : routedEvent
-        default:
-            return event
+            closeAll()
+            return nil
+        case let .closeAll(swallow):
+            closeAll()
+            return swallow ? nil : routedEvent
+        case .closeAllAsync:
+            DispatchQueue.main.async { [weak self] in self?.closeAll() }
+            return routedEvent
+        case let .closeUnanimated(swallow):
+            close(animated: false)
+            return swallow ? nil : routedEvent
+        case let .checkHover(swallow):
+            checkHover()
+            return swallow ? nil : routedEvent
         }
     }
 
@@ -1431,56 +1227,31 @@ public final class LoomMenuPresenter {
                 open.submenuTimer?.invalidate()
                 arm(open, nil)
             }
-            let back: UInt16 = LoomView.interfaceRightToLeft ? 124 : 123
-            if event.keyCode == 53 || event.keyCode == back {
-                if let parentRow = level.parentRow, levels.count > 1 {
-                    query = ""
-                    dismiss(from: levels.count - 1)
-                    if let parent = active, parent.entries.indices.contains(parentRow) { select(parent, parentRow) }
-                    return true
-                }
-            } else if event.keyCode == 123 || event.keyCode == 124 {
-                if let row = level.selected ?? level.hovered, level.entries.indices.contains(row), level.entries[row].hasSubmenu {
-                    query = ""
-                    select(level, row)
-                    activate(level, row: row, byMouse: false)
-                }
-                return true
-            }
         }
-        if event.keyCode == 53 {
-            closeAll()
-            return true
-        }
-        if event.keyCode == 36 || event.keyCode == 76 {
-            if let row = LoomMenuNavigation.returnKeySelection(level.entries, selected: level.selected, event: event) {
-                select(level, row)
-                activate(level, row: row, byMouse: false)
-            }
-            return true
-        }
-        if let key = LoomMenuNavigation.keyEquivalent(for: event) {
-            invokeKeyEquivalent(key)
-            return true
-        }
-        let typed = event.keyCode == 49 && !query.isEmpty ? " " : LoomMenuNavigation.typed(event)
-        if !typed.isEmpty, !event.modifierFlags.contains(.command) {
-            query += typed
-            queryTimer?.invalidate()
-            queryTimer = Timer.scheduledTimer(withTimeInterval: LoomMenuPresenter.searchReset, repeats: false) { [weak self] _ in self?.query = "" }
-            if let row = LoomMenuNavigation.search(level.entries, query: query, enabledOnly: style.keyboardSubmenus) { select(level, row) }
-            return true
-        }
-        switch event.keyCode {
-        case 49:
-            return !event.modifierFlags.contains(.command)
-        case 125, 126:
-            let current = level.selected ?? (style.keyboardSubmenus ? level.hovered : nil)
-            select(level, LoomMenuNavigation.step(level.entries, from: current, forward: event.keyCode == 125, wrap: style.keyboardSubmenus))
-            return true
-        default:
+        switch keyboard.press(LoomMenuKeyPress(event), entries: level.entries, selected: level.selected, hovered: level.hovered,
+                              parentRow: levels.count > 1 ? level.parentRow : nil, rtl: LoomView.interfaceRightToLeft) {
+        case .pass:
             return false
+        case .consume:
+            break
+        case .close:
+            closeAll()
+        case let .back(row):
+            dismiss(from: levels.count - 1)
+            if let parent = active, parent.entries.indices.contains(row) { select(parent, row) }
+        case let .activate(row):
+            select(level, row)
+            activate(level, row: row, byMouse: false)
+        case let .shortcut(key):
+            invokeKeyEquivalent(key)
+        case let .search(row):
+            queryTimer?.invalidate()
+            queryTimer = Timer.scheduledTimer(withTimeInterval: LoomMenuPresenter.searchReset, repeats: false) { [weak self] _ in self?.keyboard.endSearch() }
+            if let row { select(level, row) }
+        case let .select(row):
+            select(level, row)
         }
+        return true
     }
 
     public func invokeKeyEquivalent(_ key: String) {
@@ -1522,24 +1293,16 @@ public final class LoomMenuPresenter {
     }
 
     private func path(_ level: Level, row: Int) -> [Int] {
-        var path: [Int] = []
-        var current: Level? = level
-        var index = row
-        while let l = current {
-            path.insert(index, at: 0)
-            guard let parent = l.parentRow, let at = levels.firstIndex(where: { $0 === l }), at > 0 else { break }
-            index = parent
-            current = levels[at - 1]
-        }
-        return path
+        guard let index = levels.firstIndex(where: { $0 === level }) else { return [row] }
+        return LoomMenuSubtree.path(levels: levels[...index].lazy.map(\.parentRow), row: row)
     }
 
     func arm(_ level: Level, _ row: Int?) {
-        guard level.hoverArmed != row else { return }
+        guard let action = LoomMenuSubtree.arm(row, current: level.hoverArmed, entries: level.entries, handlesHover: onHover != nil) else { return }
         level.hoverArmed = row
         level.hoverTimer?.invalidate()
         level.hoverTimer = nil
-        guard let row, onHover != nil, row >= 0, row < level.entries.count, level.entries[row].hovers, level.entries[row].selectable, level.entries[row].enabled else { return }
+        guard case let .schedule(row) = action else { return }
         level.hoverTimer = Timer.scheduledTimer(withTimeInterval: LoomMenuPresenter.hoverDelay, repeats: false) { [weak self, weak level] _ in
             guard let self, let level, !self.isClosed, level.hoverArmed == row, self.levels.contains(where: { $0 === level }) else { return }
             level.hoverTimer = nil
@@ -1565,18 +1328,9 @@ public final class LoomMenuPresenter {
         }
         collect(content.runtime.root)
 
-        var hovered: Int?
-        var highlighted: Int?
-        for index in entries.indices where entries[index].selectable {
-            guard let element = elements["menu.\(index)"] else { continue }
-            let rect = content.rect(of: element)
-            if hovered == nil, rect.contains(point) { hovered = index }
-            if includingHighlight, highlighted == nil, rect.insetBy(dx: 5, dy: 1).contains(point) {
-                highlighted = index
-            }
-            if hovered != nil, !includingHighlight || highlighted != nil { break }
-        }
-        return (hovered, highlighted)
+        return LoomMenuSubtree.pointerRows(rects: { index in
+            elements["menu.\(index)"].map { content.rect(of: $0) }
+        }, entries: entries, at: point, includingHighlight: includingHighlight)
     }
 
     private func pointerRows(in level: Level, at screenPoint: NSPoint, includingHighlight: Bool) -> (hovered: Int?, highlighted: Int?) {
@@ -1593,20 +1347,16 @@ public final class LoomMenuPresenter {
         hoverCloseTimer = nil
         let mouse = NSEvent.mouseLocation
         guard let index = levels.firstIndex(where: { $0 === level }) else { return }
-        let (hovered, highlighted) = pointerRows(in: level, at: mouse, includingHighlight: true)
-        let enabled = highlighted.flatMap { level.entries[$0].enabled ? $0 : nil }
-        hover(level, enabled)
-        arm(level, enabled)
-        if level.selected != nil, hovered != nil, levels.last === level || hovered != levels[index + 1].parentRow {
-            select(level, nil)
-        }
-        if let child = index + 1 < levels.count ? levels[index + 1] : nil, hovered != child.parentRow {
-            scheduleCancel(child)
-        }
+        let child = levels.dropFirst(index + 1).first
+        let move = LoomMenuSubtree.pointerMove(over: pointerRows(in: level, at: mouse, includingHighlight: true), entries: level.entries,
+                                               selected: level.selected, childRow: child?.parentRow)
+        hover(level, move.highlighted)
+        arm(level, move.highlighted)
+        if move.clearsSelection { select(level, nil) }
+        if move.leavesSubmenu, let child { scheduleCancel(child) }
         level.submenuTimer?.invalidate()
         level.submenuTimer = nil
-        guard let hovered, level.entries[hovered].hasSubmenu, level.entries[hovered].enabled else { return }
-        if index + 1 < levels.count, levels[index + 1].parentRow == hovered { return }
+        guard let hovered = move.opening else { return }
         level.submenuTimer = Timer.scheduledTimer(withTimeInterval: LoomMenuPresenter.submenuDelay, repeats: false) { [weak self, weak level] _ in
             guard let self, let level, !self.isClosed, self.row(in: level, at: NSEvent.mouseLocation) == hovered else { return }
             self.presentSubmenu(from: level, row: hovered)
@@ -1639,10 +1389,11 @@ public final class LoomMenuPresenter {
     }
 
     private func dismiss(from index: Int) {
-        guard index > 0, index < levels.count else { return }
+        guard let clearSelection = LoomMenuSubtree.dismiss(from: index, count: levels.count,
+            parentSelection: levels[index - 1].selected, parentRow: levels[index].parentRow) else { return }
         let removed = levels[index...]
         levels.removeSubrange(index...)
-        if let parent = levels.last, let row = removed.first?.parentRow, parent.selected == row { select(parent, nil) }
+        if clearSelection, let parent = levels.last { select(parent, nil) }
         for level in removed {
             release(level)
             level.surface.dismiss { [weak self] in self?.fitHost() }
@@ -1688,67 +1439,23 @@ public final class LoomMenuPresenter {
         let itemRect = level.content.rect(of: element)
         let itemWindow = level.content.convert(itemRect, to: nil)
         let itemScreen = level.window.convertToScreen(itemWindow)
-        let size = child.surface.frame.size
-        var point = NSPoint(x: itemScreen.minX + itemRect.width - 5, y: itemScreen.maxY + itemRect.height)
-        point.y -= size.height
-        point.x -= 20
-        if LoomView.interfaceRightToLeft {
-            point.x = itemScreen.minX + 25 - size.width
-        }
-        let rect = adjust(NSRect(origin: point, size: size), parent: level)
+        let itemSize = CGSize(width: itemRect.width, height: itemRect.height)
+        let proposed = LoomMenuPlacement.submenuFrame(item: itemScreen, itemSize: itemSize,
+                                                      size: child.surface.frame.size, rtl: LoomView.interfaceRightToLeft)
+        let rect = adjust(proposed, parent: level)
         levels.append(child)
         child.frame = rect
         fitHost()
-        let menuFrame = child.surface.panel.frame
-        let centerY = itemScreen.midY - rect.minY
-        let anchorX: CGFloat = rect.midX >= itemScreen.midX ? 0 : menuFrame.width
-        let anchorY = min(max(centerY - menuFrame.minY, 0), menuFrame.height)
-        child.surface.panel.animateShow(anchor: NSPoint(x: anchorX, y: anchorY), fromScale: LoomMenuPanel.submenuAppearScale)
+        let anchor = LoomMenuPlacement.submenuAnchor(rect: rect, item: itemScreen, panel: child.surface.panel.frame)
+        child.surface.panel.animateShow(anchor: anchor, fromScale: LoomMenuPanel.submenuAppearScale)
         NSAccessibility.post(element: child.content, notification: .layoutChanged)
-    }
-
-    static func menuAnchor(rect: NSRect, cursor: NSPoint, buttonFrame: NSRect? = nil) -> NSPoint {
-        let inset = LoomMenuSurface.inset
-        let panel = rect.insetBy(dx: inset, dy: inset)
-        let source: NSPoint
-        if let buttonFrame {
-            source = NSPoint(x: buttonFrame.midX, y: panel.midY <= buttonFrame.midY ? buttonFrame.minY : buttonFrame.maxY)
-        } else {
-            source = cursor
-        }
-        return NSPoint(x: min(max(source.x - panel.minX, 0), panel.width), y: min(max(source.y - panel.minY, 0), panel.height))
-    }
-
-    static func adjustedRect(_ rect: NSRect, visible: NSRect, fullScreen: Bool, parent: NSRect?, betterInside: Bool, rtl: Bool) -> NSRect {
-        var rect = rect
-        if rect.minY < visible.minY {
-            rect.origin.y = visible.minY
-        } else if rect.maxY > visible.maxY, !fullScreen {
-            rect.origin.y = visible.maxY - rect.height
-        }
-        if rect.minX < visible.minX {
-            if let parent {
-                rect.origin.x = parent.maxX - 40
-            } else if rtl {
-                rect.origin.x = rect.minX + rect.width - 40
-            } else {
-                rect.origin.x = visible.minX + 40
-            }
-        } else if rect.maxX > visible.maxX {
-            if let parent {
-                rect.origin.x = parent.minX - rect.width + 40 + 5
-            } else {
-                rect.origin.x = rect.minX - rect.width + 40
-            }
-        }
-        return rect
     }
 
     private func adjust(_ rect: NSRect, parent: Level?) -> NSRect {
         guard let owner = parentWindow, let screen = owner.screen else { return rect }
         let fullScreen = owner.styleMask.contains(.fullScreen)
         let visible = (parent != nil || !betterInside) && !fullScreen ? screen.visibleFrame : owner.frame
-        return Self.adjustedRect(rect, visible: visible, fullScreen: fullScreen, parent: parent?.frame, betterInside: betterInside, rtl: LoomView.interfaceRightToLeft)
+        return LoomMenuPlacement.adjusted(rect, visible: visible, fullScreen: fullScreen, parent: parent?.frame, rtl: LoomView.interfaceRightToLeft)
     }
 
     private func checkHover() {
@@ -1805,6 +1512,24 @@ public final class LoomMenuPresenter {
         hoverCloseTimer = nil
         if restoreMouseMoved == false { parentWindow?.acceptsMouseMovedEvents = false }
         restoreMouseMoved = nil
+    }
+}
+
+private extension LoomMenuEventPolicy.EventKind {
+    init(_ event: NSEvent) {
+        switch event.type {
+        case .keyDown: self = .keyDown(event.keyCode)
+        case .leftMouseDown: self = .leftMouseDown
+        case .rightMouseDown: self = .rightMouseDown
+        case .otherMouseDown: self = .otherMouseDown
+        case .leftMouseUp: self = .leftMouseUp
+        case .rightMouseUp: self = .rightMouseUp
+        case .mouseMoved: self = .mouseMoved
+        case .mouseEntered: self = .mouseEntered
+        case .mouseExited: self = .mouseExited
+        case .scrollWheel: self = .scrollWheel
+        default: self = .other
+        }
     }
 }
 

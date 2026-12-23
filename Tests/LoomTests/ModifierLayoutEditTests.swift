@@ -95,6 +95,12 @@ final class ModifierLayoutEditTests: XCTestCase {
                        "Text(\"a\").font(.title) // big\n    .id(\"t\")\n    .padding(4)")
     }
 
+    func testLineCommentEndingInBlockTerminatorKeepsClosingBrace() throws {
+        let source = "VStack { Text(\"a\").id(\"t\") // was /* bold */\n    .padding(4) }"
+        XCTAssertEqual(try edit(source, "removeModifier", "padding"),
+                       "VStack { Text(\"a\").id(\"t\") // was /* bold */\n }")
+    }
+
     func testCommentAfterTheLastModifier() throws {
         XCTAssertEqual(try edit("Text(\"a\").id(\"t\")\n    .font(.title)\n    .padding(4) // inset\n", "removeModifier", "padding"),
                        "Text(\"a\").id(\"t\")\n    .font(.title)\n")
@@ -129,6 +135,33 @@ final class ModifierLayoutEditTests: XCTestCase {
 
         let comment = "VStack { Text(\"a\").id(\"t\")\r\n    .font(.title) // big\r\n    .padding(4) }"
         XCTAssertEqual(try edit(comment, "removeModifier", "padding"), "VStack { Text(\"a\").id(\"t\")\r\n    .font(.title) // big\r\n }")
+    }
+
+    func testArgumentsOfAnImportedComponentAreEditedInItsOwnList() throws {
+        func change(_ call: String, _ fields: [String: String]) throws -> String {
+            let header = "import kit from \"./kit.loom\"\n"
+            let result = try LoomElementSource.edit(header + "VStack { \(call) }", fields.merging(["element": "@kit.Tile"]) { $1 })
+            XCTAssertTrue(result.hasPrefix(header + "VStack { "), result)
+            return String(result.dropFirst((header + "VStack { ").count).dropLast(2))
+        }
+        XCTAssertEqual(try change("kit.Tile(text: \"a\", size: 2)", ["op": "set", "parameter": "text", "value": "\"b\""]), "kit.Tile(text: \"b\", size: 2)")
+        XCTAssertEqual(try change("kit.Tile(text: \"a\", size: 2)", ["op": "remove", "parameter": "text"]), "kit.Tile(size: 2)")
+        XCTAssertEqual(try change("kit.Tile", ["op": "set", "parameter": "text", "value": "\"b\""]), "kit.Tile(text: \"b\")")
+        XCTAssertEqual(try change("kit.Tile().padding(4)", ["op": "set", "parameter": "0", "modifier": "padding", "value": "8"]), "kit.Tile().padding(8)")
+    }
+
+    func testMovedAndWrappedViewsAreIndentedAlikeWithCRLF() throws {
+        let source = "VStack {\n    HStack {\n        VStack {\n            Text(\"a\")\n\n            Text(\"\"\"\n  raw\n\"\"\")\n        }.id(\"m\")\n    }\n    Text(\"end\").id(\"e\")\n}\n"
+        let wide = source.replacingOccurrences(of: "\n", with: "\r\n")
+        let operations = [
+            ["op": "wrap", "element": "m", "container": "ZStack"],
+            ["op": "move", "element": "m", "before": "e"],
+            ["op": "extract", "element": "m", "component": "Middle"],
+        ]
+        for operation in operations {
+            let expected = try LoomElementSource.edit(source, operation).replacingOccurrences(of: "\n", with: "\r\n")
+            XCTAssertEqual(try LoomElementSource.edit(wide, operation), expected)
+        }
     }
 
     func testAddingStaysNextToTheChain() throws {

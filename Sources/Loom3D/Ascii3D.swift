@@ -1,8 +1,8 @@
-import AppKit
+import Foundation
 import CoreText
 import LoomCore
 import Metal
-import simd
+import LoomSIMD
 
 public struct Ascii3DConfig: Equatable {
     public static let defaultRamp = " .:-=+*#%@"
@@ -167,9 +167,9 @@ final class AsciiGlyphAtlas {
     }
 
     static func font(size: CGFloat, bold: Bool) -> CTFont {
-        let weight: NSFont.Weight = bold ? .semibold : .medium
+        let weight: LoomFontWeight = bold ? .semibold : .medium
         if #available(macOS 10.15, *) {
-            return NSFont.monospacedSystemFont(ofSize: size, weight: weight) as CTFont
+            return LoomFont.monospacedSystemFont(ofSize: size, weight: weight)
         }
         let name = bold ? "Menlo-Bold" : "Menlo-Regular"
         return CTFontCreateWithName(name as CFString, size, nil)

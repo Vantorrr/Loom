@@ -1,7 +1,9 @@
 use crate::effects::Packet;
 use gpui::{
-    ContentMask, FillOptions, FillRule, PaintedPath, PathStyle, ScaledPixels, point, px, rgba,
+    Background, ContentMask, FillOptions, FillRule, PaintedPath, PathStyle, ScaledPixels,
+    linear_color_stop, linear_gradient, point, px, rgba,
 };
+use std::f32::consts::{FRAC_PI_2, TAU};
 use tiny_skia_path::{
     LineCap, LineJoin, Path, PathBuilder, PathSegment, Point, Stroke, StrokeDash, Transform,
 };
@@ -71,32 +73,6 @@ impl Edge {
         }
     }
 
-    fn parameter_at_length(self, mut distance: f32, length: f32) -> f32 {
-        let fraction = (distance / length).clamp(0., 1.);
-        if fraction == 0. || fraction == 1. || matches!(self, Self::Line(..)) {
-            return fraction;
-        }
-        let mut edge = self;
-        let (mut lo, mut hi) = (0., 1.);
-        for _ in 0..24 {
-            let mid = (lo + hi) * 0.5;
-            let (left, right) = edge.split(0.5);
-            let half = left.length(9);
-            if distance == half {
-                return mid;
-            }
-            if distance < half {
-                hi = mid;
-                edge = left;
-            } else {
-                lo = mid;
-                edge = right;
-                distance -= half;
-            }
-        }
-        (lo + hi) * 0.5
-    }
-
     fn append(self, out: &mut PathBuilder, moved: bool) {
         if moved || out.is_empty() {
             let (Self::Line(p, _) | Self::Cubic(p, ..)) = self;
@@ -109,20 +85,60 @@ impl Edge {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Contour {
+    start: f32,
+    end: f32,
+    closed: bool,
+}
+
+fn close_retained(
+    out: &mut PathBuilder,
+    contour: Option<usize>,
+    contours: &[Contour],
+    start: f32,
+    end: f32,
+    tolerance: f32,
+) {
+    if let Some(index) = contour {
+        let contour = contours[index];
+        if contour.closed && start <= contour.start + tolerance && end + tolerance >= contour.end {
+            out.close();
+        }
+    }
+}
+
 fn trim(path: &Path, from: f32, to: f32) -> Option<Path> {
     let mut edges = Vec::with_capacity(path.len());
+    let mut contours = Vec::new();
     let mut total = 0.;
+    let mut contour_start = 0.;
+    let mut in_contour = false;
     let mut pos = Point::default();
     let mut first = pos;
-    let mut moved = true;
     for segment in path.segments() {
-        let edge = match segment {
-            PathSegment::MoveTo(p) => {
-                first = p;
-                pos = p;
-                moved = true;
-                continue;
+        if let PathSegment::MoveTo(p) = segment {
+            if in_contour {
+                contours.push(Contour {
+                    start: contour_start,
+                    end: total,
+                    closed: false,
+                });
             }
+            in_contour = true;
+            contour_start = total;
+            first = p;
+            pos = p;
+            continue;
+        }
+        if !in_contour {
+            in_contour = true;
+            contour_start = total;
+            first = pos;
+        }
+        let close = matches!(segment, PathSegment::Close);
+        let edge = match segment {
+            PathSegment::MoveTo(_) => unreachable!(),
             PathSegment::LineTo(p) => Edge::Line(pos, p),
             PathSegment::QuadTo(c, p) => {
                 Edge::Cubic(pos, lerp(pos, c, 2. / 3.), lerp(p, c, 2. / 3.), p)
@@ -134,27 +150,49 @@ fn trim(path: &Path, from: f32, to: f32) -> Option<Path> {
         pos = p;
         let length = edge.length(10);
         if length > 0. {
-            edges.push((edge, length, moved));
+            edges.push((edge, length, contours.len()));
             total += length;
-            moved = false;
+        }
+        if close {
+            contours.push(Contour {
+                start: contour_start,
+                end: total,
+                closed: true,
+            });
+            in_contour = false;
         }
     }
+    if in_contour {
+        contours.push(Contour {
+            start: contour_start,
+            end: total,
+            closed: false,
+        });
+    }
     let (start, end) = (total * from, total * to);
+    let tolerance = total * f32::EPSILON * 2.;
     let mut offset = 0.;
     let mut out = PathBuilder::new();
-    for (edge, length, moved) in edges {
+    let mut output_contour = None;
+    for (edge, length, contour) in edges {
         if offset >= end {
             break;
         }
         if offset + length > start {
-            let t0 = edge.parameter_at_length(start - offset, length);
-            let t1 = edge.parameter_at_length(end - offset, length);
+            let t0 = ((start - offset) / length).max(0.);
+            let t1 = ((end - offset) / length).min(1.);
             let part = if t1 < 1. { edge.split(t1).0 } else { edge };
             let part = if t0 > 0. { part.split(t0 / t1).1 } else { part };
-            part.append(&mut out, moved);
+            let starts_contour = output_contour != Some(contour);
+            if starts_contour {
+                close_retained(&mut out, output_contour, &contours, start, end, tolerance);
+                output_contour = Some(contour);
+            }
+            part.append(&mut out, starts_contour);
         }
         offset += length;
     }
+    close_retained(&mut out, output_contour, &contours, start, end, tolerance);
     out.finish()
 }
 
@@ -246,6 +284,15 @@ fn draw(
         rule
     };
     let path = path.transform(Transform::from_row(a, b, c, d, tx, ty))?;
+    fill(&path, fill_rule, mask, rgba(color).into()).map(Some)
+}
+
+fn fill(
+    path: &Path,
+    fill_rule: FillRule,
+    mask: ContentMask<ScaledPixels>,
+    background: Background,
+) -> Option<PaintedPath> {
     let mut builder =
         gpui::PathBuilder::fill().with_style(PathStyle::Fill(FillOptions { fill_rule }));
     let at = |p: Point| point(px(p.x), px(p.y));
@@ -261,12 +308,74 @@ fn draw(
     let clip = ContentMask {
         bounds: mask.bounds.map(|v| px(v.0)),
     };
-    Some(Some(PaintedPath::new(
-        builder.build().ok()?,
-        1.,
-        clip,
-        rgba(color).into(),
-    )))
+    Some(PaintedPath::new(builder.build().ok()?, 1., clip, background))
+}
+
+/// Builds round-capped arcs of one circle filled with a vertical gradient over
+/// the circle's box, or None for an invalid ring.
+pub(crate) fn ring(
+    ring: &[u8],
+    matrix: Transform,
+    alpha: f32,
+    mask: ContentMask<ScaledPixels>,
+) -> Option<Option<PaintedPath>> {
+    let mut input = Packet(ring);
+    let (x, y) = (input.scalar()?, input.scalar()?);
+    let (w, h) = (input.scalar()?, input.scalar()?);
+    let (radius, width) = (input.scalar()?, input.scalar()?);
+    let (top, bottom) = (input.word()?, input.word()?);
+    let count = input.word()?;
+    if radius <= 0. || width <= 0. {
+        return Some(None);
+    }
+    let center = Point::from_xy(x + w / 2., y + h / 2.);
+    let mut path = PathBuilder::new();
+    for _ in 0..count {
+        let (start, length) = (input.scalar()?, input.scalar()?.clamp(0., TAU));
+        let pieces = (length / FRAC_PI_2).ceil();
+        let step = length / pieces.max(1.);
+        let reach = radius * 4. / 3. * (step / 4.).tan();
+        for i in 0..pieces as u32 {
+            let from = start + step * i as f32;
+            let ((s0, c0), (s1, c1)) = (from.sin_cos(), (from + step).sin_cos());
+            let a = center + Point::from_xy(radius * c0, radius * s0);
+            let b = center + Point::from_xy(radius * c1, radius * s1);
+            if i == 0 {
+                path.move_to(a.x, a.y);
+            }
+            path.cubic_to(
+                a.x - reach * s0,
+                a.y + reach * c0,
+                b.x + reach * s1,
+                b.y - reach * c1,
+                b.x,
+                b.y,
+            );
+        }
+    }
+    let Some(path) = path.finish() else {
+        return Some(None);
+    };
+    let scale = matrix.sx.hypot(matrix.ky).max(matrix.kx.hypot(matrix.sy));
+    let stroke = Stroke {
+        width,
+        line_cap: LineCap::Round,
+        ..Default::default()
+    };
+    let Some(path) = path.stroke(&stroke, scale.clamp(1., 64.)) else {
+        return Some(None);
+    };
+    let path = path.transform(matrix)?;
+    let mut ends = [Point::from_xy(x, y), Point::from_xy(x, y + h)];
+    matrix.map_points(&mut ends);
+    let bounds = path.compute_tight_bounds()?;
+    let at = |end: Point| (end.y - bounds.top()) / bounds.height();
+    let background = linear_gradient(
+        180.,
+        linear_color_stop(rgba(top), at(ends[0])),
+        linear_color_stop(rgba(bottom), at(ends[1])),
+    );
+    fill(&path, FillRule::NonZero, mask, background.opacity(alpha)).map(Some)
 }
 
 /// Builds the tiles of a path, or None for an invalid one. Nothing to paint
@@ -304,24 +413,13 @@ mod tests {
     }
 
     #[test]
-    fn trim_measures_distance_along_a_cubic() {
+    fn trim_cuts_a_cubic_at_its_parameter_like_core_animation() {
         let mut path = PathBuilder::new();
         path.move_to(0., 0.);
         path.cubic_to(0., 0., 0., 0., 100., 0.);
         let part = trim(&path.finish().unwrap(), 0.25, 0.75).unwrap();
-        assert!((part.points().first().unwrap().x - 25.).abs() < 0.01);
-        assert!((part.points().last().unwrap().x - 75.).abs() < 0.01);
-    }
-
-    #[test]
-    fn trim_cuts_a_curved_edge_at_the_requested_distance() {
-        let mut path = PathBuilder::new();
-        path.move_to(0., 0.);
-        path.cubic_to(0., 100., 100., 100., 100., 0.);
-        let part = trim(&path.finish().unwrap(), 0., 0.296875).unwrap();
-        let end = part.points().last().unwrap();
-        assert!((end.x - 15.625).abs() < 0.02);
-        assert!((end.y - 56.25).abs() < 0.02);
+        assert!((part.points().first().unwrap().x - 1.5625).abs() < 0.01);
+        assert!((part.points().last().unwrap().x - 42.1875).abs() < 0.01);
     }
 
     #[test]
@@ -333,6 +431,125 @@ mod tests {
             part.points(),
             &[Point::from_xy(0., 20.), Point::from_xy(0., 0.)]
         );
+    }
+
+    #[test]
+    fn trim_keeps_a_fully_retained_contour_closed() {
+        let mut path = PathBuilder::new();
+        path.move_to(16., 16.);
+        path.line_to(36., 16.);
+        path.line_to(36., 36.);
+        path.line_to(16., 36.);
+        path.close();
+        path.move_to(20., 50.);
+        path.line_to(100., 50.);
+        let part = trim(&path.finish().unwrap(), 0., 0.5).unwrap();
+        assert!(
+            part.segments()
+                .any(|segment| matches!(segment, PathSegment::Close))
+        );
+    }
+
+    #[test]
+    fn trim_keeps_a_complete_middle_contour_closed() {
+        let mut path = PathBuilder::new();
+        path.move_to(10., 50.);
+        path.line_to(90., 50.);
+        path.move_to(16., 16.);
+        path.line_to(36., 16.);
+        path.line_to(36., 36.);
+        path.line_to(16., 36.);
+        path.close();
+        path.move_to(10., 60.);
+        path.line_to(90., 60.);
+        let part = trim(&path.finish().unwrap(), 1. / 3., 2. / 3.).unwrap();
+        assert!(
+            part.segments()
+                .any(|segment| matches!(segment, PathSegment::Close))
+        );
+    }
+
+    #[test]
+    fn trim_leaves_a_partially_retained_closed_contour_open() {
+        let path =
+            PathBuilder::from_rect(tiny_skia_path::Rect::from_xywh(0., 0., 20., 20.).unwrap());
+        let part = trim(&path, 0., 0.5).unwrap();
+        assert!(
+            !part
+                .segments()
+                .any(|segment| matches!(segment, PathSegment::Close))
+        );
+    }
+
+    #[test]
+    fn trim_keeps_explicit_return_to_start_closed_only_when_the_contour_is_closed() {
+        let make = |closed| {
+            let mut path = PathBuilder::new();
+            path.move_to(16., 16.);
+            path.line_to(36., 16.);
+            path.line_to(36., 36.);
+            path.line_to(16., 36.);
+            path.line_to(16., 16.);
+            if closed {
+                path.close();
+            }
+            path.finish().unwrap()
+        };
+        let closed = trim(&make(true), 0., 1.).unwrap();
+        assert!(
+            closed
+                .segments()
+                .any(|segment| matches!(segment, PathSegment::Close))
+        );
+        let open = trim(&make(false), 0., 1.).unwrap();
+        assert!(
+            !open
+                .segments()
+                .any(|segment| matches!(segment, PathSegment::Close))
+        );
+    }
+
+    #[test]
+    fn raster_of_fully_retained_closed_contour_matches_untrimmed_stroke() {
+        use tiny_skia::{FillRule, Paint, Pixmap, Stroke, Transform};
+        use tiny_skia_path::{LineCap, LineJoin};
+
+        let mut square = PathBuilder::new();
+        square.move_to(16., 16.);
+        square.line_to(36., 16.);
+        square.line_to(36., 36.);
+        square.line_to(16., 36.);
+        square.close();
+        let original = square.finish().unwrap();
+        let mut combined = PathBuilder::new();
+        combined.move_to(16., 16.);
+        combined.line_to(36., 16.);
+        combined.line_to(36., 36.);
+        combined.line_to(16., 36.);
+        combined.close();
+        combined.move_to(20., 50.);
+        combined.line_to(100., 50.);
+        let trimmed = trim(&combined.finish().unwrap(), 0., 0.5).unwrap();
+        let stroke = Stroke {
+            width: 8.,
+            line_cap: LineCap::Butt,
+            line_join: LineJoin::Miter,
+            miter_limit: 4.,
+            dash: None,
+        };
+        let rasterize = |path: &Path| {
+            let outline = path.stroke(&stroke, 1.).unwrap();
+            let mut pixmap = Pixmap::new(120, 60).unwrap();
+            pixmap.fill_path(
+                &outline,
+                &Paint::default(),
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+            pixmap.data().to_vec()
+        };
+        assert_eq!(rasterize(&trimmed), rasterize(&original));
     }
 
     #[test]

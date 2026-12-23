@@ -51,6 +51,7 @@ public struct ScrollRouter: Equatable, Sendable {
     public var ownerID: String?
     public var lastEventTime: Double?
     public let gestureTimeout: Double
+    private var claimed = false
 
     public init(gestureTimeout: Double = 0.25) {
         self.gestureTimeout = (gestureTimeout.isFinite && gestureTimeout > 0) ? gestureTimeout : 0.25
@@ -60,6 +61,23 @@ public struct ScrollRouter: Equatable, Sendable {
         lockedAxis = nil
         ownerID = nil
         lastEventTime = nil
+        claimed = false
+    }
+
+    private func continues(at time: Double) -> Bool {
+        guard time.isFinite, let last = lastEventTime else { return false }
+        return time >= last && time - last <= gestureTimeout
+    }
+
+    public func isLocked(at time: Double) -> Bool { lockedAxis != nil && continues(at: time) }
+
+    public func isClaimed(at time: Double) -> Bool { claimed && continues(at: time) }
+
+    public mutating func claim(at time: Double) {
+        lockedAxis = .horizontal
+        ownerID = nil
+        lastEventTime = time
+        claimed = true
     }
 
     public mutating func route(
@@ -72,28 +90,24 @@ public struct ScrollRouter: Equatable, Sendable {
         let safeDX = dx.isFinite ? dx : 0
         let safeDY = dy.isFinite ? dy : 0
 
-        let withinGesture: Bool
-        if precise, time.isFinite, let prev = lastEventTime, time >= prev, (time - prev) <= gestureTimeout {
-            withinGesture = true
-        } else {
-            withinGesture = false
-        }
+        let withinGesture = precise && continues(at: time)
+        claimed = false
 
         let captured = withinGesture ? ownerID : nil
-        let strip = chain.first { $0.axis == .horizontal && $0.maxOffset > 0 && (captured == nil || $0.id == captured) }
+        let strip: ScrollTarget?
+        if let captured, let owner = chain.first(where: { $0.id == captured }) {
+            strip = owner.axis == .horizontal && owner.maxOffset > 0 ? owner : nil
+        } else {
+            strip = chain.first { $0.axis == .horizontal && $0.maxOffset > 0 }
+        }
         let redirect = strip?.mapsVerticalWheel == true && !(withinGesture && lockedAxis == .vertical)
         let axis: ScrollAxis
         if withinGesture, let locked = lockedAxis {
             axis = locked
         } else {
             axis = redirect || abs(safeDX) > abs(safeDY) ? .horizontal : .vertical
-            if precise {
-                lockedAxis = axis
-                ownerID = nil
-            } else {
-                lockedAxis = nil
-                ownerID = nil
-            }
+            lockedAxis = precise && chain.contains(where: { $0.axis == axis && $0.maxOffset > 0 }) ? axis : nil
+            ownerID = nil
         }
 
         if time.isFinite {

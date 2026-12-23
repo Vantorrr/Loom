@@ -1,5 +1,4 @@
 import AppKit
-import CoreText
 import LoomCore
 
 public enum LoomWritingDirection {
@@ -25,15 +24,7 @@ public enum LoomWritingDirection {
     private static func trailingSpaceIsRightToLeft(_ text: String) -> Bool {
         let probe = text + " "
         let trailingSpaceIndex = (probe as NSString).length - 1
-        let line = LoomTypesetter.line(probe)
-        guard let runs = CTLineGetGlyphRuns(line) as? [CTRun] else { return false }
-        for run in runs {
-            let range = CTRunGetStringRange(run)
-            if trailingSpaceIndex >= range.location && trailingSpaceIndex < range.location + range.length {
-                return CTRunGetStatus(run).contains(.rightToLeft)
-            }
-        }
-        return false
+        return LoomTypesetter.line(probe).directionRuns.first { NSLocationInRange(trailingSpaceIndex, $0.range) }?.isRightToLeft ?? false
     }
 
     public static func paragraphIsRightToLeft(_ textStorage: NSTextStorage, at index: Int) -> Bool? {
@@ -112,5 +103,61 @@ extension LoomTextKitEditor {
         case .natural where rightToLeft, .justified where rightToLeft: return max(padding, width - padding - caretWidth)
         default: return (paragraph?.firstLineHeadIndent ?? 0) + padding
         }
+    }
+}
+
+extension LoomTextKitEditor {
+    func isRightToLeftParagraph(at index: Int) -> Bool {
+        LoomWritingDirection.paragraphIsRightToLeft(textStorage, at: min(index, textStorage.length)) ?? false
+    }
+
+    func bidiIndex(at point: CGPoint, character: Int) -> Int? {
+        guard let line = bidiLine(at: character, upstream: false) else { return nil }
+        let used = layoutManager.lineFragmentUsedRect(forGlyphAt: layoutManager.glyphIndexForCharacter(at: line.range.location), effectiveRange: nil)
+        return line.index(at: point.x, from: used.minX, to: used.maxX, text: textStorage.string as NSString) { characters in
+            let glyphs = layoutManager.glyphRange(forCharacterRange: characters, actualCharacterRange: nil)
+            return glyphs.length > 0 ? layoutManager.boundingRect(forGlyphRange: glyphs, in: textContainer) : nil
+        }
+    }
+
+    func bidiLine(at index: Int, upstream: Bool) -> LoomBidiLine? {
+        let text = textStorage.string as NSString
+        guard text.length > 0 else { return nil }
+        let full = lineRange(at: index, upstream: upstream)
+        var range = full
+        if range.length > 0, text.character(at: NSMaxRange(range) - 1) == 10 { range.length -= 1 }
+        return Self.bidiLine(textStorage, range: range, full: full) {
+            let glyph = layoutManager.glyphIndexForCharacter(at: range.location)
+            return layoutManager.lineFragmentUsedRect(forGlyphAt: glyph, effectiveRange: nil).minX
+        }
+    }
+
+    static func bidiLine(_ textStorage: NSTextStorage, range: NSRange, full: NSRange, origin: () -> CGFloat = { 0 }) -> LoomBidiLine? {
+        guard range.length > 0, (textStorage.string as NSString).substring(with: range).unicodeScalars.contains(where: LoomBidiLine.isRightToLeft) else { return nil }
+        let rightToLeft = LoomWritingDirection.paragraphIsRightToLeft(textStorage, at: range.location) ?? false
+        let content = NSMutableAttributedString(attributedString: textStorage.attributedSubstring(from: range))
+        let style = NSMutableParagraphStyle()
+        style.baseWritingDirection = rightToLeft ? .rightToLeft : .leftToRight
+        content.addAttribute(.paragraphStyle, value: style, range: NSRange(location: 0, length: content.length))
+        let line = LoomTypesetter.line(content), start = origin()
+        let runs = line.directionRuns.filter(\.isRightToLeft).map { NSRange(location: range.location + $0.range.location, length: $0.range.length) }
+        return LoomBidiLine(range: range, full: full, rightToLeftBase: rightToLeft, rightToLeftRuns: runs) { start + line.caret(at: $0 - range.location).primary }
+    }
+
+    func bidiCaretX(at index: Int) -> CGFloat? {
+        guard let line = bidiLine(at: index, upstream: false), line.holdsCaret(at: index) else { return nil }
+        return line.caret(index)
+    }
+
+    func visualTarget(right: Bool, extending: Bool) -> Int {
+        let range = selection
+        let rightToLeft = isRightToLeftParagraph(at: head)
+        if !extending, range.length > 0 { return right != rightToLeft ? NSMaxRange(range) : range.location }
+        guard let line = bidiLine(at: head, upstream: isUpstream(at: head)), line.holdsCaret(at: head) else {
+            return horizontalTarget(forward: right != rightToLeft, extending: true)
+        }
+        let target = line.target(from: head, right: right, text: textStorage.string as NSString)
+        if target.upstream { pendingUpstream = true }
+        return target.index
     }
 }

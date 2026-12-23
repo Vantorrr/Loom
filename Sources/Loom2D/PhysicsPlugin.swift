@@ -459,7 +459,7 @@ public final class LoomPhysicsPlugin: LoomViewPlugin {
                         }
                         if brokenBodies[key] == child.style.body {
                             brokenSeen[key] = child.style.body
-                            (child.renderObject as? CALayer)?.opacity = 0
+                            hideBrokenBody(child)
                             continue
                         }
                         if let i = existing { remove(at: i) }
@@ -586,7 +586,13 @@ public final class LoomPhysicsPlugin: LoomViewPlugin {
         if (oldWorld != game.worldSize || oldBounds != c.bounds) && containerSize != .zero { rebuildBounds() }
         rng = c.seed
         world.gravity = c.gravity / c.scale
-        if rescale { rebuildAll() }
+        if rescale {
+            for i in game.tilemaps.indices {
+                game.tilemaps[i].spec = .null
+                game.tilemaps[i].scale = 0
+            }
+            rebuildAll()
+        }
         for b in bodies where b.dynamic { world.wake(b.id) }
         wakeDeformables()
         if !c.paused {
@@ -750,6 +756,10 @@ public final class LoomPhysicsPlugin: LoomViewPlugin {
         guard config.continuous, let game = budget.continuous else { return total < budget.bodies }
         guard total < max(budget.bodies, game.bodies) else { return false }
         return moving ? movingTotal < game.movingBodies : total - movingTotal < game.staticBodies
+    }
+
+    func hideBrokenBody(_ element: Element) {
+        (element.renderObject as? CALayer)?.opacity = 0
     }
 
     func remove(at i: Int) {
@@ -1286,7 +1296,7 @@ public final class LoomPhysicsPlugin: LoomViewPlugin {
         return contentPoint(CGPoint(x: q.x - l.bounds.minX, y: q.y - l.bounds.minY))
     }
 
-    public func mouseDown(_ view: LoomView, at p: CGPoint, event: NSEvent) -> Bool {
+    public func mouseDown(_ view: LoomView, at p: CGPoint, event: LoomInputEvent) -> Bool {
         pressedWorld = nil
         guard !secondaries.isEmpty else { return mouseDownHere(view, at: p, event: event) }
         for w in orderedWorlds.reversed() where w.local(p, view) != nil {
@@ -1312,7 +1322,7 @@ public final class LoomPhysicsPlugin: LoomViewPlugin {
         return mouseUpHere(view, at: p)
     }
 
-    func mouseDownHere(_ view: LoomView, at p: CGPoint, event: NSEvent) -> Bool {
+    func mouseDownHere(_ view: LoomView, at p: CGPoint, event: LoomInputEvent) -> Bool {
         guard let q = local(p, view) else { return false }
         if handlers.contains("key") || handlers.contains("keyUp") || drivesKeys, view.window?.firstResponder !== view { view.window?.makeFirstResponder(view) }
         let wp = V2(Float(q.x), Float(q.y)) / config.scale
@@ -1961,7 +1971,7 @@ extension LoomPhysicsPlugin {
 
     // MARK: keys
 
-    static func keyName(_ event: NSEvent) -> String {
+    static func keyName(_ event: LoomInputEvent) -> String {
         LoomPlugins.keyName(event)
     }
 
@@ -1975,7 +1985,7 @@ extension LoomPhysicsPlugin {
         return isAttached(c, root)
     }
 
-    public func keyDown(_ view: LoomView, event: NSEvent) -> Bool {
+    public func keyDown(_ view: LoomView, event: LoomInputEvent) -> Bool {
         let shown = worlds.filter { $0.containerOnScreen }
         guard !shown.isEmpty else { return false }
         if !event.isARepeat { heldKeyNames[event.keyCode] = LoomPhysicsPlugin.keyName(event) }
@@ -2000,7 +2010,7 @@ extension LoomPhysicsPlugin {
         return taken || driving
     }
 
-    public func keyUp(_ view: LoomView, event: NSEvent) -> Bool {
+    public func keyUp(_ view: LoomView, event: LoomInputEvent) -> Bool {
         heldKeyNames[event.keyCode] = nil
         guard keysDown.remove(event.keyCode) != nil else { return false }
         let name = LoomPhysicsPlugin.keyName(event)

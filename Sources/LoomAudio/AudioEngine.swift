@@ -1,6 +1,6 @@
 import AVFoundation
+import LoomCore
 import LoomUI
-import QuartzCore
 import LoomSIMD
 
 struct LoomAudioInputs {
@@ -28,7 +28,7 @@ struct LoomAudioInputs {
 }
 
 public final class LoomAudioEngine {
-    public static let sampleRate = 48000.0
+    public static let sampleRate = LoomAudioClip.outputRate
     static let stereoFormat = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 2)!
     static let monoFormat = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1)!
 
@@ -128,7 +128,7 @@ public final class LoomAudioEngine {
     }
 
     public var now: Double {
-        offline ? Double(renderedFrames) / Self.sampleRate : CACurrentMediaTime()
+        offline ? Double(renderedFrames) / Self.sampleRate : LoomTraceClock.uptime()
     }
 
     public var isRunning: Bool { engine.isRunning }
@@ -163,7 +163,7 @@ public final class LoomAudioEngine {
             player.play()
             return
         }
-        pendingStarts.append(PendingStart(player: player, persists: persists, began: CACurrentMediaTime(), wanted: wanted))
+        pendingStarts.append(PendingStart(player: player, persists: persists, began: LoomTraceClock.uptime(), wanted: wanted))
         pollStarts(slowly: false)
     }
 
@@ -186,7 +186,7 @@ public final class LoomAudioEngine {
             pendingStarts.removeAll()
             for start in ready where start.wanted() { start.player.play() }
         }
-        let now = CACurrentMediaTime(), stopped = !engine.isRunning
+        let now = LoomTraceClock.uptime(), stopped = !engine.isRunning
         let waiting = pendingStarts.count
         pendingStarts.removeAll { !$0.persists && (stopped || now - $0.began > Self.startWaitSeconds) }
         droppedStarts += waiting - pendingStarts.count
@@ -722,29 +722,16 @@ public final class LoomAudioSession {
             apply(v, volume: v.volume * v.gain)
             return
         }
-        var pan = v.pan
-        var att: Float = 1
-        if v.positional, let p {
-            let range = v.range > 0 ? v.range : settings.range
-            let d = p - listener2D
-            if range > 0 {
-                pan = clamp(pan + d.x / (range * 0.5), -1, 1)
-                let dist = simd_length(SIMD2(d.x, d.y))
-                let t = clamp(1 - dist / range, 0, 1)
-                att = t * t * (3 - 2 * t)
-                if settings.rolloff != 1, settings.rolloff > 0 { att = pow(att, settings.rolloff) }
-            }
-        }
+        let placement = LoomAudioPlacement(pan: v.pan, offset: v.positional ? p.map { $0 - listener2D } : nil,
+                                           range: v.range > 0 ? v.range : settings.range, rolloff: settings.rolloff)
         if v.spatial {
             let l = listener3D
-            let right = simd_normalize(simd_cross(l.forward, l.up))
-            let angle = pan * .pi / 2
-            apply(v, point: l.position + right * sin(angle) + simd_normalize(l.forward) * cos(angle))
-        } else if abs(v.appliedPan - pan) > 0.0005 {
-            v.appliedPan = pan
-            v.player.pan = pan
+            apply(v, point: placement.point(around: l.position, forward: l.forward, up: l.up))
+        } else if abs(v.appliedPan - placement.pan) > 0.0005 {
+            v.appliedPan = placement.pan
+            v.player.pan = placement.pan
         }
-        apply(v, volume: v.volume * v.gain * att)
+        apply(v, volume: v.volume * v.gain * placement.attenuation)
     }
 
     @inline(__always) private func apply(_ v: LoomAudioVoice, volume: Float) {
@@ -761,7 +748,7 @@ public final class LoomAudioSession {
     }
 
     public func update() {
-        let start = CACurrentMediaTime()
+        let start = LoomTraceClock.uptime()
         let now = engine.now
         if !paused {
             for v in voices where v.active {
@@ -783,7 +770,7 @@ public final class LoomAudioSession {
             }
             stepMusic(now)
         }
-        let us = (CACurrentMediaTime() - start) * 1e6
+        let us = (LoomTraceClock.uptime() - start) * 1e6
         stats.updates += 1
         stats.lastUpdateMicros = us
         stats.maxUpdateMicros = max(stats.maxUpdateMicros, us)
@@ -974,5 +961,3 @@ public final class LoomAudioSession {
         engine.noteIdle()
     }
 }
-
-@inline(__always) func clamp<T: Comparable>(_ v: T, _ lo: T, _ hi: T) -> T { min(max(v, lo), hi) }

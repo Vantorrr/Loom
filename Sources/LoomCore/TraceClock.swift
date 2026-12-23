@@ -1,16 +1,14 @@
-#if canImport(QuartzCore)
-import QuartzCore
-#else
-import Dispatch
-#endif
+import Foundation
 
 public enum LoomTraceClock {
-    #if canImport(QuartzCore)
-    public static let origin = CACurrentMediaTime()
-    #else
-    public static let origin = Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000
-    #endif
+    static let originNanoseconds = uptimeNanoseconds()
+    public static let origin = Double(originNanoseconds) / 1_000_000_000
     public static var glideActive = false
+
+    @inline(__always)
+    public static func uptime() -> Double {
+        Double(uptimeNanoseconds()) / 1_000_000_000
+    }
 
     @inline(__always)
     public static func uptimeNanoseconds() -> UInt64 {

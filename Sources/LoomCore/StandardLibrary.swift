@@ -1,8 +1,5 @@
-import LoomWireBytes
-#if canImport(CommonCrypto)
-import CommonCrypto
-#endif
 import Foundation
+import LoomWireBytes
 
 extension Builtin {
     static let standardNames = Dictionary(uniqueKeysWithValues: allCases
@@ -317,7 +314,7 @@ extension VM {
             guard let name = first.asString, !name.isEmpty else { return .null }
             return imageSizeValue(env?.imageSize(name))
         case .mixColors:
-            guard args.count == 3 || args.count == 4, let from = ColorRef(first), let to = ColorRef(second), let fraction = args[2].asDouble, fraction.isFinite else { return .null }
+            guard args.count == 3 || args.count == 4, let from = ColorRef.operand(first), let to = ColorRef.operand(second), let fraction = args[2].asDouble, fraction.isFinite else { return .null }
             let hsb = args.count == 4 && args[3] == .string("hsb")
             let text = ColorRef.mixedGenericRGB(from, to, fraction, hsb: hsb).string
             return text.utf8.count <= ColorRef.maxMixedLength ? .string(text) : .null
@@ -415,25 +412,43 @@ extension VM {
     private static let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
 
     static func characterIndex(of part: String, in text: String, from start: Int) -> Int {
-        let isIndependentASCII: (UInt8) -> Bool = { $0 < 128 && $0 != UInt8(ascii: "\r") }
-        let bytes = text.utf8
-        let pattern = part.utf8
-        if start == 0, LoomText.hasOneSpelling(pattern) {
-            let at: String.Index
-            if #available(macOS 26, *) {
-                guard let offset = LoomText.find(bytes.span, pattern.span) else { return -1 }
-                at = bytes.index(bytes.startIndex, offsetBy: offset)
-            } else {
-                guard let index = LoomText.find(bytes, pattern) else { return -1 }
-                at = index
+        guard start >= 0 else { return -1 }
+        if #available(macOS 26, *) {
+            #if compiler(>=6.3)
+            let query = part.utf8Span
+            let input = text.utf8Span
+            let needle = query.span
+            let bytes = input.span
+            #else
+            let needle = part.utf8.span
+            let bytes = text.utf8.span
+            #endif
+            if LoomText.isPlain(needle), LoomText.isPlain(bytes) {
+                return LoomText.find(bytes, needle, from: start) ?? -1
             }
-            if LoomText.wholeMatch(in: text, at: at, length: pattern.count) {
-                return text.distance(from: text.startIndex, to: at)
+            if start == 0, LoomText.hasOneSpelling(needle) {
+                guard let offset = LoomText.find(bytes, needle) else { return -1 }
+                if LoomText.isBoundary(bytes, before: offset), LoomText.isBoundary(bytes, after: offset + needle.count) {
+                    let at = text.utf8.index(text.utf8.startIndex, offsetBy: offset)
+                    if LoomText.wholeMatch(in: text, at: at, length: needle.count) {
+                        return text.distance(from: text.startIndex, to: at)
+                    }
+                }
             }
-        }
-        if pattern.allSatisfy(isIndependentASCII), bytes.allSatisfy(isIndependentASCII) {
-            guard start <= bytes.count else { return -1 }
-            return patternIndex(of: Array(pattern), in: bytes.dropFirst(start), from: start)
+        } else {
+            let isIndependentASCII: (UInt8) -> Bool = { $0 < 128 && $0 != UInt8(ascii: "\r") }
+            let bytes = text.utf8
+            let pattern = part.utf8
+            if start == 0, LoomText.hasOneSpelling(pattern) {
+                guard let at = LoomText.find(bytes, pattern) else { return -1 }
+                if LoomText.wholeMatch(in: text, at: at, length: pattern.count) {
+                    return text.distance(from: text.startIndex, to: at)
+                }
+            }
+            if pattern.allSatisfy(isIndependentASCII), bytes.allSatisfy(isIndependentASCII) {
+                guard start <= bytes.count else { return -1 }
+                return patternIndex(of: Array(pattern), in: bytes.dropFirst(start), from: start)
+            }
         }
         guard let startIndex = text.index(text.startIndex, offsetBy: start, limitedBy: text.endIndex) else { return -1 }
         return patternIndex(of: Array(part), in: text[startIndex...], from: start)
@@ -516,14 +531,7 @@ extension VM {
     }
 
     private static func sha256(_ text: String) -> [UInt8] {
-        #if canImport(CommonCrypto)
-        let input = Array(text.utf8)
-        var digest = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
-        _ = CC_SHA256(input, CC_LONG(input.count), &digest)
-        return digest
-        #else
-        return LoomSHA256.digest(Array(text.utf8))
-        #endif
+        LoomSHA256.digest(Array(text.utf8))
     }
 
     private static func hexadecimal(_ bytes: [UInt8]) -> String {
@@ -568,7 +576,7 @@ extension VM {
                 maxFractionDigits = option.asInt.map { max(0, min($0, 12)) }
             }
             let number: NSNumber
-            if case let .int(integer) = input { number = NSNumber(value: integer) } else { number = NSNumber(value: value) }
+            if case let .int(integer) = input { number = LoomFormatters.exactNumber(Int64(integer)) } else { number = NSNumber(value: value) }
             return LoomFormatters.formatNumber(number, locale: locale, currencyCode: currencyCode, maxFractionDigits: maxFractionDigits).map(string) ?? .null
         case .formatDate:
             guard value.magnitude <= 253_402_300_799,
@@ -732,6 +740,13 @@ enum LoomFormatters {
         static var fileSizeCache = BoundedCache<Locale, MeasurementFormatter>()
     }
     #endif
+
+    static func exactNumber(_ value: Int64) -> NSNumber {
+        #if canImport(Darwin)
+        if value.magnitude > 1 << 53 { return NSDecimalNumber(value: value) }
+        #endif
+        return NSNumber(value: value)
+    }
 
     static func formatNumber(_ number: NSNumber, locale: Locale, currencyCode: String?, maxFractionDigits: Int?) -> String? {
         let key = NumberKey(locale: locale, currencyCode: currencyCode, maxFractionDigits: maxFractionDigits)

@@ -14,10 +14,12 @@ extension Desktop {
     static var home: Screen?
     #if LOOM_PLATFORM_SERVICES && (os(Linux) || os(Windows))
     static var displays: PlatformObservation?
+    static var network: PlatformObservation?
     #endif
 
     static func start(_ options: Options) throws -> Screen {
-        let base = options.screen.deletingLastPathComponent().deletingLastPathComponent()
+        guard let screenURL = options.screen else { throw Failure(Options.usage) }
+        let base = screenURL.deletingLastPathComponent().deletingLastPathComponent()
         let screens = try DemoScreens.list(base)
         let made = try Screen(options, state: ["screens": DemoScreens.value(screens)])
         made.emitted = { name, args in
@@ -47,11 +49,13 @@ extension Desktop {
 do {
     let options = try Options(Array(CommandLine.arguments.dropFirst()))
     Log.verbose = options.verbose
+    GlassSetting.requested = options.glass
     #if LOOM_PLATFORM_SERVICES && (os(Linux) || os(Windows))
     #if os(Linux)
     LinuxPlatform.install()
     #else
     WindowsPlatform.install()
+    loom_host_attend { WindowsPlatform.drain() }
     #endif
     if options.verbose {
         func describe() -> String {
@@ -59,6 +63,9 @@ do {
         }
         Log.warn("displays: " + describe())
         Desktop.displays = Platform.current.screens.observeParameters { Log.warn("displays changed: " + describe()) }
+        #if os(Windows)
+        Desktop.network = Platform.current.network.observePath(on: .main) { Log.warn("network: connected \($0.isConnected), metered \($0.isMetered)") }
+        #endif
     }
     #endif
     #if os(Windows) && LOOM_PLATFORM_SERVICES

@@ -114,26 +114,37 @@ struct Access {
             node.selected = s.accessibilitySelected
             node.focused = field?.element === e
             node.allowed.formUnion(allowed(e))
-            if s.onAccessibilityAction != nil, !s.disabled { node.names = Self.names(e) }
+            node.names = Self.names(e) + Self.swipes(e).map(\.title)
             node.link = single(e, rich)
             if node.link != nil, !s.disabled { node.allowed.insert(.press) }
             found.append(node)
             if node.link == nil, Self.linked(rich) { found.append(contentsOf: links(e)) }
             guard s.accessibilityRole.hasSuffix("WithChildren") else { return }
         }
+        if e.isPager {
+            let pages = e.layoutChildren
+            if !pages.isEmpty { visit(pages[e.selectedPage], &found) }
+            return
+        }
         for c in e.children where e.hostsChosenAlternative(c) { visit(c, &found) }
     }
 
     static func names(_ e: Element) -> [String] {
+        guard e.style.onAccessibilityAction != nil, !e.style.disabled else { return [] }
         let names = e.style.accessibilityActions
         return names.isEmpty ? [e.style.accessibilityAction] : names
+    }
+
+    static func swipes(_ e: Element) -> [SwipeOption] {
+        let named = names(e)
+        return SwipeOption.all(e).filter { !$0.title.isEmpty && !named.contains($0.title) }
     }
 
     private func allowed(_ e: Element) -> Allowed {
         let s = e.style
         var allowed: Allowed = [.reveal]
         if s.onMenu != nil { allowed.insert(.menu) }
-        if Field.takes(e), !s.disabled { return allowed.union(Field.secret(e) ? .focus : [.focus, .edit]) }
+        if Field.takes(e) { return s.disabled ? allowed : allowed.union(Field.secret(e) ? .focus : [.focus, .edit]) }
         if s.onAccessibilityPress != nil ? !s.disabled : Screen.interactive(e) && e.kind != .slider { allowed.insert(.press) }
         let slides = e.kind == .stepSlider || (e.kind == .slider && (s.binding != nil || s.onChange != nil))
         if !s.disabled, slides || s.onAccessibilityAdjust != nil { allowed.insert(.adjust) }
@@ -157,6 +168,7 @@ struct Access {
         case .textField: return Field.secret(e) ? .secret : Field.multiline(e) ? .area : .field
         case .searchField: return .search
         case .tokenField, .codeField: return Field.secret(e) ? .secret : .field
+        case .keyEntry: return .field
         default: return s.onTap != nil || s.onAccessibilityPress != nil ? .button : s.onAccessibilityAdjust != nil ? .slider : nil
         }
     }
@@ -168,8 +180,7 @@ struct Access {
     private static func linked(_ rich: LoomParsedSpans?) -> Bool { rich?.rich.runs.contains { $0.link != nil } ?? false }
 
     private func words(_ e: Element, _ rich: LoomParsedSpans?) -> String {
-        let text = rich?.string ?? e.style.rawText
-        return Self.bare(text.isEmpty ? e.style.counter + (e.style.counterCount ?? "") : text)
+        Self.bare(rich?.string ?? e.style.rawText)
     }
 
     private static func bare(_ text: String) -> String {
@@ -215,6 +226,9 @@ struct Access {
         case .textField, .searchField, .tokenField, .codeField:
             if node.label.isEmpty { node.label = s.placeholder }
             if !Field.secret(e) { node.value = field?.element === e ? field?.edit.text ?? "" : texts.text(e) }
+        case .keyEntry:
+            if !node.value.isEmpty { node.help = node.value }
+            node.value = s.text
         default:
             gather(e, &node)
         }
@@ -267,10 +281,10 @@ struct Access {
     }
 
     private func segments(_ e: Element) -> [Node] {
-        let s = e.style, pose = place(e), frames = Painter.segmentFrames(e, type)
+        let s = e.style, pose = place(e), frames = screen.segmentFrames(of: e), menu: Allowed = s.onMenu == nil ? [] : .menu
         return zip(SegmentOption.read(s.steps), frames).enumerated().map { index, item in
             Node(element: e, screen: screen, part: UInt32(index), role: .radioButton, frame: pose.bounds(item.1), label: item.0.title, help: s.accessibilityHelp, enabled: !s.disabled,
-                 on: index == Int(s.value), allowed: s.disabled ? [.reveal] : [.press, .reveal])
+                 on: index == Int(s.value), allowed: s.disabled ? [.reveal] : [.press, menu, .reveal])
         }
     }
 

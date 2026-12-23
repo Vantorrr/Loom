@@ -213,12 +213,27 @@ final class TextAlongPathTests: XCTestCase {
         let letters = try XCTUnwrap(layer.pathLetters)
         let spec = try XCTUnwrap(letters.placed)
         let root = try XCTUnwrap(view.layer)
-        LoomView.pause(root)
+        root.pauseAnimations()
         let paused = try XCTUnwrap(letters.travelled(spec))
         Thread.sleep(forTimeInterval: 0.3)
         XCTAssertEqual(try XCTUnwrap(letters.travelled(spec)), paused, accuracy: 0.01)
-        LoomView.resume(root)
+        root.resumeAnimations()
         XCTAssertEqual(try XCTUnwrap(letters.travelled(spec)), paused, accuracy: 0.5)
         _ = window
+    }
+
+    func testAnAbsurdPathRectFallsBackToTheBounds() throws {
+        TextLayer.reducesMotion = { false }
+        let (view, _, layer) = try render("""
+        state width = 100.0
+        ZStack(alignment: .topLeading) {
+            Text("around").id("ring").frame(width: 200, height: 100).alongPath(rect: [0, 0, width, 100], speed: 20)
+        }
+        """)
+        view.runtime.set("width", .double(1e300))
+        view.updateNow()
+        let letters = try XCTUnwrap(layer.pathLetters)
+        XCTAssertFalse(letters.clusters.isEmpty)
+        XCTAssertTrue(letters.clusters.allSatisfy { $0.layer.position.x.isFinite && $0.layer.position.x <= 200 })
     }
 }

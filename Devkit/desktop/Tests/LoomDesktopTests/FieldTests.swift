@@ -1,4 +1,5 @@
 @testable import LoomDesktop
+import CLoomHost
 import LoomCompiler
 import LoomCore
 import XCTest
@@ -75,6 +76,21 @@ final class FieldTests: XCTestCase {
         XCTAssertNil(field.spot)
     }
 
+    func testFieldRejectsTextItsAllowPatternDoesNotMatch() throws {
+        let (session, field) = try open("""
+        state amount = ""
+        VStack { TextField("Amount", text: $amount).allow("[0-9.,]") }
+        """)
+        type("12", into: field, session)
+        field.edit.select(0..<2)
+        type("abc", into: field, session)
+        field.edit.replace(with: "abc")
+        field.edit.mark(with: "abc")
+        field.edit.unmark()
+        XCTAssertEqual(field.edit.text, "12")
+        XCTAssertEqual(field.edit.selection, 0..<2)
+    }
+
     func testBoundFieldShowsAValueRestoredByItsAction() throws {
         let (session, field) = try open("""
         state code = ""
@@ -142,6 +158,45 @@ final class FieldTests: XCTestCase {
         XCTAssertTrue(screen.focus(on: "middle"))
         screen.frame(size, scale: 1, time: 2)
         XCTAssertEqual(screen.accessNodes().first(where: \.focused)?.label, "Middle")
+    }
+
+    func testFocusOnlyVisitsTheSelectedPagerPage() throws {
+        let document = try LoomCompiler.compile("""
+        state page = 0
+        on check() { emit("current", focusedField) }
+        Pager(selection: $page) {
+            VStack { TextField("First").id("first") }
+            VStack { TextField("Second").id("second") }
+        }
+        """)
+        let size = CGSize(width: 300, height: 200)
+        let screen = try Screen(document: document, title: "", size: size, state: [:])
+        var current: String?
+        screen.emitted = { _, args in
+            current = args.first?.text
+            return true
+        }
+        screen.frame(size, scale: 1, time: 0)
+        XCTAssertFalse(screen.hasMultipleFields)
+        XCTAssertFalse(screen.focus(on: "second"))
+        XCTAssertTrue(screen.focus(on: "first"))
+        screen.key("tab", modifiers: 0)
+        screen.send("check")
+        XCTAssertEqual(current, "first")
+        screen.key("tab", modifiers: 1)
+        screen.send("check")
+        XCTAssertEqual(current, "first")
+
+        screen.change(0) { $0.set("page", .int(1)) }
+        screen.frame(size, scale: 1, time: 1)
+        XCTAssertFalse(screen.editing)
+        screen.send("check")
+        XCTAssertEqual(current, "")
+        XCTAssertFalse(screen.focus(on: "first"))
+        XCTAssertTrue(screen.focus(on: "second"))
+        screen.key("tab", modifiers: 1)
+        screen.send("check")
+        XCTAssertEqual(current, "second")
     }
 
     func testFocusLeavesAnInactiveAlternative() throws {
@@ -235,5 +290,30 @@ final class FieldTests: XCTestCase {
         XCTAssertEqual(screen.accessNodes().last?.label, "[]")
         screen.send("check")
         XCTAssertEqual(events, [["true", "search"], ["false", ""], ["group"], [""]])
+    }
+
+    func testWrappedFieldEdgesUseOriginalTextOffsets() throws {
+        let image = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
+        defer { try? FileManager.default.removeItem(at: image) }
+        let captured = loom_host_capture(image.path, 96, 96, 1, { _, _, _, _ in },
+                                         { _, _, _, _, _, _ in }, { _, _, _, _, _ in }, { _, _, _ in }, { _ in false })
+        guard captured else { return XCTFail("Could not initialize the desktop text system") }
+        let typesetter = try Typesetter(palette: Palette(file: nil, name: "Day"), images: Images(icons: nil, media: nil))
+        for secure in [false, true] {
+            let (session, field) = try open("""
+            VStack { TextField("Message").secure(\(secure)).lineLimit(5).frame(width: 96) }
+            """)
+            let element = try XCTUnwrap(field.element)
+            let text = String(repeating: secure ? "👩‍👧a" : "éé", count: 48)
+            type(text, into: field, session)
+            let layout = FieldLayout(element, typesetter, field: field, texts: FieldTexts())
+            let block = layout.block
+            guard block.lines > 1 else { return XCTFail("Expected wrapped text") }
+            let stride = (secure ? "•" : "é").utf8.count
+            let firstEnd = text.prefix(block.end(0) / stride).utf16.count
+            let lastStart = text.prefix(block.start(block.lines - 1) / stride).utf16.count
+            XCTAssertEqual(layout.edge(0, end: true).offset, firstEnd)
+            XCTAssertEqual(layout.edge(text.utf16.count, end: false).offset, lastStart)
+        }
     }
 }

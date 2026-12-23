@@ -99,7 +99,7 @@ struct GLTFDocument {
                     mesh.material = defaultMaterial
                 }
                 if let instances {
-                    if transforms.isEmpty { transforms = try instances.transforms(store: store, world: global[n]) }
+                    if transforms.isEmpty { transforms = try instances.transforms(store: store, world: bindTransform(for: n)) }
                     for transform in transforms {
                         var copy = mesh
                         try bake(&copy, transform: transform, what: what)
@@ -302,6 +302,20 @@ struct GLTFDocument {
         return -1
     }
 
+    private func bindTransform(for node: Int) -> GM4 {
+        let rigid = rigidJoint(for: node)
+        guard rigid >= 0 else { return global[node] }
+        let joint = joints[rigid].node
+        guard GLTFMath.finiteInverse(global[joint]) == nil else { return global[node] }
+        var transform = matrix_identity_float4x4
+        var n = node
+        while n != joint {
+            transform = GLTFMath.tqs(nodes[n].t, nodes[n].r, nodes[n].s) * transform
+            n = parent[n]
+        }
+        return GLTFMath.translation(global[joint].columns.3) * transform
+    }
+
     private mutating func primitive(_ p: JObject, node: Int, meshIndex: Int, what: String, copies: Int) throws -> ModelPreviewPayload.Mesh? {
         let mode = p["mode"] == nil ? 4 : try J.index(p["mode"]).orThrow("\(what) mode")
         guard mode <= 6 else { throw GLTFError.malformed("\(what) mode is invalid") }
@@ -359,7 +373,7 @@ struct GLTFDocument {
             }
             (jointIndices, jointWeights) = try skinWeights(sets, map: skinJointMap[skin], vertexCount: vc, what: what)
         } else {
-            transform = global[node]
+            transform = bindTransform(for: node)
             let rigid = rigidJoint(for: node)
             if rigid >= 0 {
                 jointIndices = [UInt16](repeating: 0, count: vc * 4)
@@ -381,15 +395,23 @@ struct GLTFDocument {
         return mesh
     }
 
+    private static func cardScale(_ m: GM4) -> Double {
+        let a0 = Double(m.columns.0.x), a1 = Double(m.columns.0.y), a2 = Double(m.columns.0.z)
+        let b0 = Double(m.columns.1.x), b1 = Double(m.columns.1.y), b2 = Double(m.columns.1.z)
+        let c0 = Double(m.columns.2.x), c1 = Double(m.columns.2.y), c2 = Double(m.columns.2.z)
+        let det = a0 * (b1 * c2 - b2 * c1) - b0 * (a1 * c2 - a2 * c1) + c0 * (a1 * b2 - a2 * b1)
+        return pow(abs(det), 1.0 / 3.0)
+    }
+
     private func bake(_ mesh: inout ModelPreviewPayload.Mesh, transform: GM4?, what: String) throws {
         if let m = transform {
             GLTFMath.bake(m, positions: &mesh.positions, normals: &mesh.normals, indices: &mesh.indices)
-            if !mesh.cards.isEmpty {
-                let scale = Float(pow(Double(abs(simd_determinant(simd_float3x3(SIMD3(m.columns.0.x, m.columns.0.y, m.columns.0.z), SIMD3(m.columns.1.x, m.columns.1.y, m.columns.1.z), SIMD3(m.columns.2.x, m.columns.2.y, m.columns.2.z))))), 1.0 / 3.0))
-                mesh.cards = mesh.cards.map { $0 * scale }
-            }
         }
-        mesh.cards = mesh.cards.map { min(max($0, -ModelPreviewPayload.maxCardOffset), ModelPreviewPayload.maxCardOffset) }
+        if !mesh.cards.isEmpty {
+            let scale = transform.map(Self.cardScale) ?? 1.0
+            let limit = Double(ModelPreviewPayload.maxCardOffset)
+            mesh.cards = mesh.cards.map { Float(min(max(Double($0) * scale, -limit), limit)) }
+        }
         for v in mesh.positions where !(abs(v) <= ModelPreviewPayload.maxPositionMagnitude) {
             guard v.isFinite else { throw GLTFError.malformed("\(what) positions are not finite") }
             throw GLTFError.limitExceeded("\(what) positions are beyond ±\(ModelPreviewPayload.maxPositionMagnitude)")

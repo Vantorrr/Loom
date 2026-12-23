@@ -201,7 +201,7 @@ final class LoomSplitTicker {
             split.tickerRegistered = true
             splits.append(Weak(split: split))
         }
-        if stop == nil || clock?.view?.window == nil {
+        if stop == nil || clock?.view?.frameWindow == nil {
             attach(to: split)
         }
     }
@@ -475,7 +475,7 @@ public final class LoomSplit {
         }
         trailingContainer.layer?.masksToBounds = true
         trailingContainer.autoresizingMask = [.minXMargin, .height]
-        LoomView.liveSplits.add(self)
+        LoomView.liveSplits.insert(self)
     }
 
     public static func owning(_ pane: LoomSplitPane) -> LoomSplit? {
@@ -494,7 +494,7 @@ public final class LoomSplit {
     }
 
     public static func hosting(_ view: NSView) -> LoomSplit? {
-        LoomView.liveSplits.allObjects.first { $0.view === view }
+        LoomView.liveSplits.live.first { $0.view === view }
     }
 
     public var panes: [LoomSplitPane] {

@@ -50,6 +50,14 @@ final class StandardLibraryTests: XCTestCase {
         }
     }
 
+    func testClearIsAColorInPairsAndBlends() throws {
+        XCTAssertEqual(ColorRef(try eval("color(light: .white, dark: .clear)")), .themed(.token("white"), .rgba(0)))
+        XCTAssertEqual(ColorRef(try eval("color(light: .clear, dark: .white, opacity: 0.5)")), .themed(.rgba(0), .alpha(.token("white"), 0.5)))
+        XCTAssertEqual(ColorRef(try eval("color(.clear, opacity: 0.5)")), .rgba(0))
+        XCTAssertEqual(ColorRef(try eval("mixColors(.clear, .accent, 0.25)")), .mixColors(.rgba(0), .token("accent"), 0.25))
+        XCTAssertEqual(ColorRef(try eval("mixColors(.accent, .clear, 0.25, \"hsb\")")), .mixHSB(.token("accent"), .rgba(0), 0.25))
+    }
+
     func testCallLabelsPreserveOrdinaryArgumentsAndOrderColorChannels() throws {
         XCTAssertEqual(try eval(#"substring("abcd", from: 1, to: 3,)"#), .string("bc"))
         for name in ["color", "colour"] {
@@ -147,6 +155,14 @@ final class StandardLibraryTests: XCTestCase {
         XCTAssertEqual(try eval("oklchToRGB([0.5, 0.1, 1], -1)"), .null)
         XCTAssertThrowsError(try LoomCompiler.compile("Text(str(oklch([1, 1, 1], 2)))"))
         XCTAssertThrowsError(try LoomCompiler.compile("Text(str(oklchToRGB()))"))
+    }
+
+    func testFormattersKeepEveryDigitOfALargeInteger() throws {
+        let doc = try LoomCompiler.compile("state n = 0\nstate out = []\non run { out = [formatNumber(n), formatCurrency(n, \"USD\")] }\nText(\"\")")
+        let runtime = LoomRuntime(document: doc, environment: FixedEnvironment(locale: "en_US", timeZoneSeconds: 0))
+        runtime.set("n", .int(9_007_199_254_740_993))
+        _ = runtime.handle("run")
+        XCTAssertEqual(runtime.value(of: "out"), .list([.string("9,007,199,254,740,993"), .string("$9,007,199,254,740,993.00")]))
     }
 
     func testFormatNumberAndFormatCurrency() throws {

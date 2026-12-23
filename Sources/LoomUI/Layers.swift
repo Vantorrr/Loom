@@ -1731,7 +1731,7 @@ final class TextLayer: LoomLayer {
         dropStream()
         guard !TextLayer.reducesMotion(), let old, let new, let shown, let parent = superlayer, mask == nil,
               !hasTiles, selection == nil, roll == nil, shader == nil, letters == nil, !revealed else { return }
-        if interrupted == nil, TextStream.isNumericUpdate(old.string as String, new.string as String) {
+        if interrupted == nil, LoomStreamedText.isNumericUpdate(old.string as String, new.string as String) {
             let fade = TextLayer.contentTransition("fade")
             fade.duration = 0.14
             add(fade, forKey: kCATransition)
@@ -2695,7 +2695,7 @@ final class ImageLayer: LoomLayer {
         }
     }
 
-    static func clips(_ mode: String) -> Bool { mode == "center" || mode == "fill" || mode == "aspectFill" }
+    static func clips(_ mode: String) -> Bool { LoomImageTransform.clips(mode) }
 
     static func options(_ e: Element) -> LoomImageOptions {
         let s = e.style
@@ -3874,7 +3874,7 @@ final class ScrollLayer: LoomLayer {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             defer { CATransaction.commit() }
-            if bendsBottom, let bend = LoomScrollBend() {
+            if bendsBottom, let bend = LoomScrollBend(portal: LoomLensRuntime.portalType) {
                 self.bend = bend
                 insertSublayer(bend.clip, below: indicator)
                 insertSublayer(bend.edge, below: indicator)

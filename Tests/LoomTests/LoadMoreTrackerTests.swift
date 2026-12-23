@@ -3,6 +3,126 @@ import LoomCore
 import XCTest
 
 final class LoadMoreTrackerTests: XCTestCase {
+    func testSharedPagingFiresWhenASectionChangesToAnotherSectionsToken() throws {
+        let document = try LoomCompiler.compile("""
+        state thirdRows = 10
+        state loading = false
+        state thirdHidden = true
+        ScrollView {
+            VStack {
+                for i in range(10) key i { Text("Строка") }
+            }.loadMore(token: 10)
+            VStack {
+                for i in range(20) key i { Text("Строка") }
+            }.loadMore(token: 20)
+            VStack {
+                for i in range(thirdRows) key i { Text("Строка") }
+            }.loadMore(loading: loading, token: thirdRows).hidden(thirdHidden)
+        }.frame(height: 200)
+        """)
+        let session = LoomLayoutSession(document: document, measurer: FixedMeasurer())
+        let tracker = LoomLoadMoreTracker()
+        func pages() -> [String] {
+            _ = session.layout(in: CGSize(width: 240, height: 200))
+            var requested: [String] = []
+            tracker.check(session.runtime) { requested.append($0) }
+            return requested
+        }
+
+        XCTAssertEqual(pages(), ["list"])
+        XCTAssertEqual(pages(), [])
+
+        session.runtime.set("thirdHidden", .bool(false))
+        XCTAssertEqual(pages(), [])
+
+        session.runtime.set("thirdRows", .int(20))
+        XCTAssertEqual(pages(), ["list"])
+        XCTAssertEqual(pages(), [])
+
+        session.runtime.set("thirdHidden", .bool(true))
+        session.runtime.set("thirdRows", .int(10))
+        XCTAssertEqual(pages(), [])
+
+        session.runtime.set("thirdHidden", .bool(false))
+        XCTAssertEqual(pages(), ["list"])
+        XCTAssertEqual(pages(), [])
+
+        session.runtime.set("loading", .bool(true))
+        session.runtime.set("thirdRows", .int(30))
+        XCTAssertEqual(pages(), [])
+
+        session.runtime.set("loading", .bool(false))
+        XCTAssertEqual(pages(), ["list"])
+        XCTAssertEqual(pages(), [])
+    }
+
+    func testSharedPagingKeepsItsRequestWhenDuplicateTargetsChange() throws {
+        let document = try LoomCompiler.compile("""
+        state second = true
+        state alternate = false
+        state replacement = false
+        ScrollView {
+            VStack { Text("Первая секция") }.loadMore(token: 10)
+            VStack { Text("Вторая секция") }.loadMore(enabled: second, token: 10)
+            if alternate {
+                VStack { Text("Дополнительная секция") }.loadMore(token: 10)
+                VStack { Text("Последняя секция") }.loadMore(token: 10)
+            } else if replacement {
+                VStack { Text("Замена") }.loadMore(token: 10)
+            }
+        }.frame(height: 200)
+        """)
+        let session = LoomLayoutSession(document: document, measurer: FixedMeasurer())
+        let tracker = LoomLoadMoreTracker()
+        func pages() -> [String] {
+            _ = session.layout(in: CGSize(width: 240, height: 200))
+            var requested: [String] = []
+            tracker.check(session.runtime) { requested.append($0) }
+            return requested
+        }
+
+        XCTAssertEqual(pages(), ["list"])
+        session.runtime.set("second", .bool(false))
+        XCTAssertEqual(pages(), [])
+        session.runtime.set("second", .bool(true))
+        XCTAssertEqual(pages(), [])
+        session.runtime.set("alternate", .bool(true))
+        XCTAssertEqual(pages(), [])
+        session.runtime.set("alternate", .bool(false))
+        session.runtime.set("replacement", .bool(true))
+        XCTAssertEqual(pages(), [])
+        session.runtime.set("replacement", .bool(false))
+        XCTAssertEqual(pages(), [])
+    }
+
+    func testOnlyTheShownViewThatFitsAlternativeLoadsPages() throws {
+        let document = try LoomCompiler.compile("""
+        state rows = 2
+        ViewThatFits {
+            HStack(spacing: 0) {
+                ScrollView {
+                    VStack { for i in range(rows) key i { Text("Row") } }
+                }.frame(width: 300).loadMore(token: rows)
+                Text("Details")
+            }
+            ScrollView {
+                VStack { for i in range(rows) key i { Text("Row") } }
+            }.loadMore(token: rows)
+        }
+        """)
+        for width in [240, 500] {
+            let session = LoomLayoutSession(document: document, measurer: FixedMeasurer())
+            let tracker = LoomLoadMoreTracker()
+            for rows in 2...4 {
+                session.runtime.set("rows", .int(rows))
+                _ = session.layout(in: CGSize(width: width, height: 200))
+                var requested: [String] = []
+                tracker.check(session.runtime) { requested.append($0) }
+                XCTAssertEqual(requested, ["list"], "width \(width), rows \(rows)")
+            }
+        }
+    }
+
     func testScrollViewModifierPagesAgainForANewTokenWhileThereIsMore() throws {
         let document = try LoomCompiler.compile("""
         state rows = 2

@@ -1,6 +1,14 @@
 import Foundation
 import LoomCore
 
+extension ElementStyle {
+    var desktopBackdrop: Value {
+        let value = backdrop
+        if case let .record(fields) = value, fields["material"]?.asString == "variableBlur" { return .null }
+        return value
+    }
+}
+
 final class Look {
     enum Surface {
         case none
@@ -25,6 +33,7 @@ final class Look {
     let hidden: Bool
     let skipped: Bool
     let raised: Bool
+    let groups: Bool
     let draws: Bool
     let clips: Bool
     let bounded: Bool
@@ -35,6 +44,7 @@ final class Look {
     private let rounded: Bool
     private var corners: (size: CGSize, radii: Radii)?
     private var text: Text?
+    var changes: ShownContent?
 
     init(_ e: Element, _ palette: Palette, _ generation: Int) {
         let s = e.style, scrolls = e.kind.isScroll
@@ -43,6 +53,7 @@ final class Look {
         hidden = s.hidden
         skipped = s.hidden || s.maskContent
         raised = s.zIndex != 0
+        groups = s.glassGroup >= 0
         draws = Self.draws(e.kind)
         clips = (s.clip || scrolls) && s.shadow == 0 && s.pathData.isEmpty
         bounded = s.clip || scrolls
@@ -62,12 +73,12 @@ final class Look {
 
     private static func surface(_ e: Element, _ palette: Palette) -> Surface {
         let s = e.style
-        guard e.kind != .textField, e.kind != .searchField, s.shadow <= 0, s.shadowStyle == .null, s.pathData.isEmpty, s.gradient == .null, s.backdrop == .null,
+        guard e.kind != .textField, e.kind != .searchField, s.shadow <= 0, s.shadowStyle == .null, s.pathData.isEmpty, s.gradient == .null, s.desktopBackdrop == .null,
               s.borderSides == .null, s.mask == .null, s.pressColor == nil, s.hoverColor == nil else { return .custom }
         let ink: Ink?
         switch e.kind {
         case .circle, .rect: ink = palette.ink(s.background ?? s.foreground)
-        case .divider, .slider, .progress, .toggle, .segments, .stepSlider: ink = nil
+        case .divider, .slider, .progress, .toggle, .segments, .stepSlider, .radialProgress: ink = nil
         default: ink = palette.ink(s.background)
         }
         let border = e.kind == .segments ? 0 : Double(s.borderWidth)

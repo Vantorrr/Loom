@@ -12,7 +12,6 @@ final class PlatformTests: XCTestCase {
         Platform.install(WindowsPlatform(owner))
         let host = Platform.current
         let general = host.pasteboard
-        XCTAssertTrue(host.workspace is WindowsWorkspace)
         let helper = IsolatedHelper(name: "helper", operations: [.echo])
         XCTAssertTrue(host.isolatedService(helper) === host.isolatedService(helper))
         XCTAssertTrue(general.copy("system 👋"))
@@ -33,34 +32,29 @@ final class PlatformTests: XCTestCase {
     func testServicesWithoutAWindowsVersionComeFromTheInstalledPlatform() {
         let base = Platform.current
         let platform = WindowsPlatform(FakeOwner())
-        XCTAssertTrue(platform.mediaControls === base.mediaControls)
         XCTAssertTrue(platform.location === base.location)
         XCTAssertTrue(platform.userVerification === base.userVerification)
         XCTAssertTrue(platform.mapSnapshots === base.mapSnapshots)
+        XCTAssertTrue(platform.formulaFonts === base.formulaFonts)
         XCTAssertEqual(platform.biometricsAvailable, base.biometricsAvailable)
         XCTAssertEqual(platform.distanceString(meters: 1_500), base.distanceString(meters: 1_500))
     }
 
-    func testWorkspaceSelectsFilesInSameFolderAndFallsBackToOpeningFolderOnce() {
-        var selections: [[String]] = []
-        var opened: [String] = []
-        var accept = true
-        let workspace = WindowsWorkspace(base: Platform.current.workspace, select: { files, _ in
-            selections.append(files)
-            return accept
-        }, openFolder: { opened.append($0) })
-        let first = URL(fileURLWithPath: "/tmp/Downloads/a.zip")
-        let second = URL(fileURLWithPath: "/tmp/Downloads/b.zip")
-        let other = URL(fileURLWithPath: "/tmp/Pictures/c.png")
-        workspace.activateFileViewerSelecting([first, second, other])
-        XCTAssertEqual(selections.count, 2)
-        XCTAssertEqual(selections.first, [first.standardizedFileURL.path, second.standardizedFileURL.path])
-        XCTAssertEqual(selections.last, [other.standardizedFileURL.path])
-        XCTAssertTrue(opened.isEmpty)
+    func testIdleTimeComesFromTheReadings() {
+        let input = WindowsPlatform(FakeOwner(), idle: { 90 }).input
+        XCTAssertEqual(input.idleTime, 90)
+        XCTAssertEqual(input.interactionIdleTime, 90)
+    }
 
-        accept = false
-        workspace.activateFileViewerSelecting([first, second])
-        XCTAssertEqual(opened, [first.standardizedFileURL.deletingLastPathComponent().path])
+    func testDrivePathDoesNotAdvertiseURL() {
+        let owner = FakeOwner()
+        let board = WindowsPlatform(owner).pasteboard
+        let path = #"C:\Users\A\report.txt"#
+        XCTAssertTrue(Clipboard(owner).copy(path))
+        XCTAssertEqual(board.types, [.string])
+        XCTAssertEqual(board.availableType(from: [.url, .string]), .string)
+        XCTAssertNil(board.string(forType: .url))
+        XCTAssertEqual(board.string(forType: .string), path)
     }
 
     func testFormatPriorityAndOwnershipChange() throws {

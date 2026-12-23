@@ -1,5 +1,6 @@
 #if (DEBUG || LOOM_BENCH) && os(macOS)
-import AppKit
+import Foundation
+import LoomGeometry
 import LoomWireBytes
 
 struct GPUIResource: Hashable {
@@ -107,6 +108,19 @@ struct GPUIPath: Equatable {
     var dashes: [Float] = []
 }
 
+struct GPUIRing: Equatable {
+    struct Arc: Equatable {
+        var start: Float
+        var length: Float
+    }
+    var rect: CGRect
+    var radius: Float
+    var width: Float
+    var top: UInt32
+    var bottom: UInt32
+    var arcs: [Arc]
+}
+
 struct GPUIGlassLook: Equatable {
     var blur: Float = 0
     var chroma: Float = 1
@@ -154,6 +168,7 @@ enum GPUIItem: Equatable {
     case gradient(GPUIGradient)
     case image(GPUIImage)
     case path(GPUIPath)
+    case ring(GPUIRing)
     case text(GPUITextRun)
     case pushClip(CGRect, GPUIRadii)
     case popClip
@@ -310,24 +325,18 @@ final class GPUIDisplayEncoder: GPUIDisplaySink {
         writer.end()
     }
 
-    static func reusableCapacity(_ count: Int) -> Int {
-        guard count > 1 << 17 else { return count }
-        let step = 1 << (Int.bitWidth - count.leadingZeroBitCount - 2)
-        return (count + step - 1) / step * step
-    }
-
-    func take() -> Data {
-        var data = Data(capacity: Self.reusableCapacity(pixels.reduce(writer.count * 4) { $0 + $1.data.count }))
+    func take() -> [Data] {
+        var parts: [Data] = []
+        parts.reserveCapacity(pixels.count * 2 + 1)
         var start = 0
-        for index in pixels.indices {
-            writer.appendBytes(start ..< pixels[index].wordOffset, to: &data)
-            data.append(pixels[index].data)
-            pixels[index].data = Data()
-            start = pixels[index].wordOffset
+        for (offset, data) in pixels {
+            parts.append(writer.bytes(start ..< offset))
+            if !data.isEmpty { parts.append(data) }
+            start = offset
         }
-        writer.appendBytes(start ..< writer.count, to: &data)
+        parts.append(writer.bytes(start ..< writer.count))
         pixels.removeAll()
-        return data
+        return parts
     }
 }
 
@@ -339,7 +348,7 @@ private struct GPUIDisplayListWriter {
         case registerGlyph, releaseGlyph, registerText, releaseText, text, registerColorGlyph
         case keep = 32
         case radialGradient = 64, sweepGradient, beginMask, maskContent, endMask
-        case backdrop, beginShadow, endShadow, pushBlend, popBlend, pushLayer, popLayer
+        case backdrop, beginShadow, endShadow, pushBlend, popBlend, pushLayer, popLayer, ring
     }
 
     private var words = ContiguousArray<UInt32>()
@@ -516,6 +525,18 @@ private struct GPUIDisplayListWriter {
             scalar(path.dashPhase)
             word(UInt32(path.dashes.count))
             for dash in path.dashes { scalar(dash) }
+        case let .ring(ring):
+            record(.ring, 36 + ring.arcs.count * 8)
+            rect(ring.rect)
+            scalar(ring.radius)
+            scalar(ring.width)
+            word(ring.top)
+            word(ring.bottom)
+            word(UInt32(ring.arcs.count))
+            for arc in ring.arcs {
+                scalar(arc.start)
+                scalar(arc.length)
+            }
         case let .text(run):
             record(.text, 44)
             resource(run.resource)
@@ -579,20 +600,19 @@ private struct GPUIDisplayListWriter {
 
     mutating func end() { record(.end) }
 
-    func appendBytes(_ range: Range<Int>, to data: inout Data) {
+    func bytes(_ range: Range<Int>) -> Data {
         #if compiler(>=6.4) && _endian(little)
         if #available(macOS 10.14.4, *) {
             let source = Span<UInt8>(viewing: words.span.extracting(range).bytes)
-            let start = data.count
-            data.count += source.count
-            var buffer = data.mutableSpan
-            var tail = buffer._mutatingExtracting(start...)
-            precondition(tail.count == source.count)
-            for i in 0..<source.count { tail[i] = source[i] }
-            return
+            var data = Data(count: source.count)
+            var target = data.mutableSpan
+            for i in 0..<source.count { target[i] = source[i] }
+            return data
         }
         #endif
+        var data = Data(capacity: range.count * 4)
         LoomWireBytes.appendWords(Array(words[range]), to: &data)
+        return data
     }
 }
 #endif

@@ -94,8 +94,7 @@ public enum ChartMath {
                 let s = series[only]
                 let weight = w[only]
                 if let mm = s.minMax(in: window) {
-                    let top = Swift.max(0, mm.max * weight)
-                    return (0...Swift.max(top, 1e-9), nil)
+                    return (rangeFromZero(to: mm.max * weight), nil)
                 }
                 return (0...1, nil)
             }
@@ -137,7 +136,7 @@ public enum ChartMath {
                     }
                 }
             }
-            return (0...Swift.max(maxSum, 1e-9), nil)
+            return (rangeFromZero(to: maxSum), nil)
         }
 
         if type == .bars || (type == .step && !dualAxis) {
@@ -147,14 +146,14 @@ public enum ChartMath {
                     maxVal = Swift.max(maxVal, mm.max * w[si])
                 }
             }
-            return (0...Swift.max(maxVal, 1e-9), nil)
+            return (rangeFromZero(to: maxVal), nil)
         }
 
         if dualAxis && series.count >= 2 {
             let r0 = series[0].minMax(in: window) ?? (0, 1)
             let r1 = series[1].minMax(in: window) ?? (0, 1)
             if type == .step {
-                return (0...Swift.max(1e-9, r0.max), 0...Swift.max(1e-9, r1.max))
+                return (rangeFromZero(to: r0.max), rangeFromZero(to: r1.max))
             }
             return (normalizeSpan(r0.min, r0.max), normalizeSpan(r1.min, r1.max))
         }
@@ -172,6 +171,10 @@ public enum ChartMath {
         }
         if type == .area && loVal > 0 { loVal = 0 }
         return (normalizeSpan(loVal, hiVal), nil)
+    }
+
+    private static func rangeFromZero(to top: Double) -> ClosedRange<Double> {
+        0...(top > 0 ? top : 1)
     }
 
     private static func normalizeSpan(_ lo: Double, _ hi: Double) -> ClosedRange<Double> {
@@ -211,8 +214,7 @@ public enum ChartMath {
         }
 
         for i in lo..<hi {
-            let offset = (x[i] - lowerX) * scale
-            let next = offset < 0 ? -1 : (offset >= Double(columns) ? columns : Int(offset))
+            let next = pixelColumn(x[i], lowerX: lowerX, scale: scale, columns: columns)
             let value = y[i]
             if next != column {
                 if column != -2 { appendExtrema() }
@@ -281,6 +283,7 @@ public enum ChartMath {
 
     @inline(__always) private static func pixelColumn(_ x: Double, lowerX: Double, scale: Double, columns: Int) -> Int {
         let offset = (x - lowerX) * scale
+        guard !offset.isNaN else { return -1 }
         return offset < 0 ? -1 : (offset >= Double(columns) ? columns : Int(offset))
     }
 
@@ -725,7 +728,10 @@ public enum ChartMath {
         if abs(value - value.rounded()) < 1e-6 && abs(value) < 9e15 {
             return formatGroupedInteger(Int64(value.rounded()))
         }
-        return trimFraction(value, digits: 2)
+        let text = trimFraction(value, digits: 2)
+        let whole = text.prefix { $0 != "." }
+        guard abs(value) >= 999, abs(value) < 9e15, let integer = Int64(whole) else { return text }
+        return formatGroupedInteger(integer) + text[whole.endIndex...]
     }
 
     public static func formatCurrencyDetail(_ value: Double, currency: String) -> String {
@@ -796,17 +802,6 @@ public enum ChartMath {
         indices.removeAll(keepingCapacity: true)
         guard let first = x.first, let last = x.last, plotWidth > 0, stepInterval > 0 else { return }
         let daily = format == .day || format == .timeOfDay
-        let scaleInterval: Double
-        if type == .line || type == .area {
-            switch format {
-            case .day, .auto: scaleInterval = 86_400
-            case .hour: scaleInterval = 3_600
-            case .minutes5: scaleInterval = 300
-            case .timeOfDay: scaleInterval = stepInterval
-            }
-        } else {
-            scaleInterval = stepInterval
-        }
 
         let start = first - (type.usesTrailingBuckets ? stepInterval : 0)
         let span = last - start
@@ -814,7 +809,9 @@ public enum ChartMath {
         let upper = start + range.upperBound * span
         let visibleSpan = upper - lower
         let maxLabels = Double(plotWidth) / (daily ? 50 : 40)
-        let targetStride = max(visibleSpan / scaleInterval / maxLabels, visibleSpan / stepInterval / Double(plotWidth))
+        let visibleSamples = samplePosition(of: upper, in: x, stepInterval: stepInterval)
+            - samplePosition(of: lower, in: x, stepInterval: stepInterval)
+        let targetStride = visibleSamples / maxLabels
         var stride = 1
         while Double(stride) < targetStride && stride < x.count {
             stride *= 2
@@ -831,6 +828,13 @@ public enum ChartMath {
             if value > upper + bleed { break }
             index += stride
         }
+    }
+
+    private static func samplePosition(of value: Double, in x: [Double], stepInterval: Double) -> Double {
+        let next = lowerBound(x, target: value)
+        guard next > 0 else { return (value - x[0]) / stepInterval }
+        guard next < x.count else { return Double(x.count - 1) }
+        return Double(next) - (x[next] - value) / (x[next] - x[next - 1])
     }
 
     public static func formatXLabel(_ xValue: Double, format: ChartXFormat) -> String {
@@ -933,14 +937,11 @@ public enum ChartMath {
     }
 
     public static func pagedRange(index: Int, count: Int) -> ClosedRange<Double> {
-        guard count > 0 else { return 0...1 }
-        let index = max(0, min(count - 1, index))
-        return (Double(index) / Double(count))...(Double(index + 1) / Double(count))
+        ChartPreviewInteraction.pagedRange(index: index, count: count)
     }
 
     public static func pagedIndex(center: Double, count: Int) -> Int {
-        guard count > 0, center.isFinite else { return 0 }
-        return min(count - 1, Int(max(0, min(1, center)) * Double(count)))
+        ChartPreviewInteraction.pagedIndex(center: center, count: count)
     }
 
     public static func pieSlices(
@@ -959,47 +960,60 @@ public enum ChartMath {
         }
         guard window.lowerBound < window.upperBound else { return [] }
         let w = weights ?? data.series.indices.map { i in (i < visible.count ? visible[i] : true) ? 1.0 : 0.0 }
-        var sums = [Double](repeating: 0, count: data.series.count)
-        var grandTotal = 0.0
-        for si in data.series.indices {
-            let weight = si < w.count ? w[si] : 1
-            guard weight > 0.001 else { continue }
-            var total = 0.0
-            let vals = data.series[si].values
-            let size = ChartSeries.blockSize
-            var i = window.lowerBound
-            if window.count >= size * 2 && !data.series[si].blockMaxs.isEmpty {
-                let maxima = data.series[si].blockMaxs
-                while i < window.upperBound {
+        var peakValue = 0.0
+        var peakWeight = 0.0
+        func accumulate(valueDivisor: Double, weightDivisor: Double) -> (sums: [Double], total: Double) {
+            var sums = [Double](repeating: 0, count: data.series.count)
+            var grandTotal = 0.0
+            for si in data.series.indices {
+                let weight = si < w.count ? w[si] : 1
+                guard weight.isFinite, weight > 0.001 else { continue }
+                let series = data.series[si]
+                let upper = Swift.min(window.upperBound, series.values.count)
+                let size = ChartSeries.blockSize
+                let useBlocks = upper - window.lowerBound >= size * 2 && !series.blockMaxs.isEmpty
+                var i = window.lowerBound
+                var total = 0.0
+                var factor = weight / weightDivisor
+                var multiplier = 1.0
+                while i < upper {
                     let block = i / size
-                    let end = Swift.min(window.upperBound, (block + 1) * size)
-                    if maxima[block] <= 0 {
+                    let end = useBlocks ? Swift.min(upper, (block + 1) * size) : upper
+                    if useBlocks && series.blockMaxs[block] <= 0 {
                         i = end
                         continue
                     }
                     while i < end {
-                        let v = vals[i]
-                        if v > 0 { total += v }
+                        let v = series.values[i]
                         i += 1
+                        guard v.isFinite, v > 0 else { continue }
+                        peakValue = Swift.max(peakValue, v)
+                        let term = v / valueDivisor
+                        let next = total + term * multiplier
+                        if !next.isFinite && factor < 1 {
+                            multiplier = factor
+                            factor = 1
+                            total = total * multiplier + term * multiplier
+                        } else {
+                            total = next
+                        }
                     }
                 }
-            } else {
-                while i < window.upperBound {
-                    let v = vals[i]
-                    if v > 0 { total += v }
-                    i += 1
-                }
+                if total > 0 { peakWeight = Swift.max(peakWeight, weight) }
+                sums[si] = total * factor
+                grandTotal += sums[si]
             }
-            let weighted = total * weight
-            sums[si] = weighted
-            grandTotal += weighted
+            return (sums, grandTotal)
         }
+        let raw = accumulate(valueDivisor: 1, weightDivisor: 1)
+        let sums = raw.sums
+        let (shareSums, grandTotal) = raw.total.isFinite ? raw : accumulate(valueDivisor: peakValue, weightDivisor: peakWeight)
         guard grandTotal > 0 else { return [] }
         var slices: [ChartPieSlice] = []
         slices.reserveCapacity(data.series.count)
         var angle = Double.pi / 3
-        for si in data.series.indices where sums[si] > 0 {
-            let frac = sums[si] / grandTotal
+        for si in data.series.indices where shareSums[si] > 0 {
+            let frac = shareSums[si] / grandTotal
             let sweep = frac * Double.pi * 2.0
             let pct = Int((frac * 100.0).rounded())
             slices.append(ChartPieSlice(

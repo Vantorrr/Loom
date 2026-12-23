@@ -5,10 +5,43 @@ pub const PAGE: u32 = 2048;
 pub const SHORT_PAGE_HEIGHT: u32 = 256;
 pub const GUTTER: u32 = 2;
 pub const PREPARED_IDLE_SWEEPS: u32 = 1;
+pub const DECODED_IDLE_SWEEPS: u32 = 2;
 pub const PREPARED_COPY_CAP: usize = 32;
 
 pub fn padded(extent: u32) -> u32 {
     extent.saturating_add(2 * GUTTER)
+}
+
+#[derive(Default)]
+pub struct ScratchShelf {
+    pub needed: u32,
+    x: u32,
+    y: u32,
+    row_height: u32,
+}
+
+impl ScratchShelf {
+    pub fn alloc(&mut self, height: u32, w: u32, h: u32) -> Option<(u32, u32)> {
+        let (w, h) = (padded(w), padded(h));
+        if w > PAGE || h > height {
+            return None;
+        }
+        let wrap = self.x + w > PAGE;
+        let y = if wrap { self.y + self.row_height } else { self.y };
+        if y + h > height {
+            return None;
+        }
+        if wrap {
+            self.y = y;
+            self.x = 0;
+            self.row_height = 0;
+        }
+        let at = (self.x + GUTTER, self.y + GUTTER);
+        self.x += w;
+        self.row_height = self.row_height.max(h);
+        self.needed = self.needed.max(self.y + self.row_height);
+        Some(at)
+    }
 }
 
 /// Page heights are the powers of two from the short page to the full one.
@@ -46,6 +79,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn failed_wrap_leaves_room_for_a_narrow_slot() {
+        let mut page = ScratchShelf::default();
+        assert_eq!(page.alloc(256, 1200, 200), Some((2, 2)));
+        assert_eq!(page.alloc(256, 2000, 200), None);
+        assert_eq!(page.alloc(256, 800, 200), Some((1206, 2)));
+        assert_eq!(page.needed, 204);
+        assert_eq!(page.alloc(256, 2000, 48), Some((2, 206)));
+        assert_eq!(page.needed, 256);
+        assert_eq!(page.alloc(256, 2000, 1), None);
+    }
+
+    #[test]
     fn short_slots_use_quarter_megabyte_pages() {
         assert_eq!(scratch_page_height(padded(32)), SHORT_PAGE_HEIGHT);
         assert_eq!(scratch_page_height(SHORT_PAGE_HEIGHT), SHORT_PAGE_HEIGHT);
@@ -75,11 +120,16 @@ mod tests {
     #[test]
     fn unused_prepared_images_are_not_kept_across_idle_sweeps() {
         assert_eq!(PREPARED_IDLE_SWEEPS, 1);
+        assert_eq!(DECODED_IDLE_SWEEPS, 2);
         assert_eq!(PREPARED_COPY_CAP, 32);
         let copies_before = PREPARED_COPY_CAP * pixmap_bytes(512, 512);
         let copies_after = pixmap_bytes(512, 512);
         assert_eq!(copies_before, 32 * 1024 * 1024);
         assert_eq!(copies_after, 1024 * 1024);
+        let decoded_before = 64 * pixmap_bytes(512, 512);
+        let decoded_after = 0;
+        assert_eq!(decoded_before, 64 * 1024 * 1024);
+        assert_eq!(decoded_after, 0);
     }
 
     #[test]

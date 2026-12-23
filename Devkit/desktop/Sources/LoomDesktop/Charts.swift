@@ -1,10 +1,24 @@
 import Foundation
 import LoomCore
 
-struct ChartShape {
-    let series: Int
-    var points: [CGPoint] = []
-    var bars: [(index: Int, rect: CGRect)] = []
+typealias ChartShape = ChartSeriesPath<ChartTrace>
+typealias ChartShapes = ChartPlotLayout<ChartTraces>
+
+enum ChartTrace: Equatable {
+    case line([CGPoint])
+    case polygon([CGPoint])
+    case bars([CGRect])
+}
+
+enum ChartTraces: ChartPathBuilder {
+    static func polyline(_ points: [CGPoint], closed: Bool) -> ChartTrace { closed ? .polygon(points) : .line(points) }
+    static func outline(_ line: ChartTrace, step: Bool) -> ChartTrace { line }
+    static func underlay(_ line: ChartTrace, end: CGPoint, start: CGPoint) -> ChartTrace? {
+        guard case let .line(points) = line else { return nil }
+        return .polygon(points + [end, start])
+    }
+    static func rectangles(_ rects: [CGRect]) -> ChartTrace { .bars(rects) }
+    static func rectangle(_ rect: CGRect) -> ChartTrace { .bars([rect]) }
 }
 
 struct ChartPlane {
@@ -36,60 +50,12 @@ struct ChartPlane {
 
     func axis(_ series: Int) -> ClosedRange<Double> { series == 1 ? right ?? left : left }
 
-    func shapes() -> [ChartShape] {
-        let window = ChartMath.visibleIndexWindow(x: data.x, range: range, leadingInterval: Self.leading(data, type))
-        let columns = max(1, Int((size.width * 2).rounded(.up)))
-        let shown = data.series.indices.filter { mask[$0] }
-        switch type {
-        case .line, .area, .step: return shown.compactMap { line($0, window, columns) }
-        case .stackedArea, .percent: return bands(shown, window, columns)
-        case .bars, .stackedBars: return bars(shown, window, columns)
-        case .pie: return []
-        }
+    func shapes(_ layout: ChartShapes, hovered: Int? = nil) -> [ChartShape] {
+        layout.makePaths(ChartPlotInput(data: data, type: type, size: size, scale: 2, range: range, left: left, right: right, weights: weights,
+                                        hoveredIndex: hovered, preview: isPreview))
     }
 
-    private func line(_ index: Int, _ window: Range<Int>, _ columns: Int) -> ChartShape? {
-        let values = data.series[index].values, axis = axis(index)
-        var samples: [Int] = []
-        ChartMath.pixelColumnSamples(x: data.x, y: values, window: window, lowerX: low, upperX: high, columns: columns, into: &samples)
-        var shape = ChartShape(series: index)
-        var previous = samples.first.map { data.x[$0] - data.stepInterval } ?? 0
-        for sample in samples {
-            let y = y(values[sample], axis)
-            if type == .step { shape.points.append(CGPoint(x: x(previous), y: y)) }
-            previous = data.x[sample]
-            shape.points.append(CGPoint(x: x(previous), y: y))
-        }
-        return shape.points.count > 1 ? shape : nil
-    }
-
-    private func bands(_ shown: [Int], _ window: Range<Int>, _ columns: Int) -> [ChartShape] {
-        let (xs, bands) = ChartMath.decimateStacked(x: data.x, series: data.series, weights: weights, window: window, maxBuckets: columns, normalized: type == .percent)
-        guard xs.count > 1 else { return [] }
-        func edge(_ index: Int) -> [CGPoint] { xs.indices.map { CGPoint(x: x(xs[$0]), y: y(index < 0 ? 0 : bands[index][$0], left)) } }
-        return shown.map { ChartShape(series: $0, points: edge($0) + edge($0 - 1).reversed()) }
-    }
-
-    private func bars(_ shown: [Int], _ window: Range<Int>, _ columns: Int) -> [ChartShape] {
-        var shapes = shown.map { ChartShape(series: $0) }
-        let stacked = type == .stackedBars || isPreview
-        for bucket in ChartMath.decimateBars(x: data.x, series: data.series, weights: weights, window: window, maxBuckets: columns, stepInterval: data.stepInterval) {
-            let start = x(bucket.x - bucket.width), width = max(1, x(bucket.x) - start)
-            let gap: CGFloat = width > 4 ? 1 : 0
-            let bar = max(1, (width - gap * CGFloat(shown.count + 1)) / CGFloat(max(1, shown.count)))
-            var sum = 0.0
-            for (slot, index) in shown.enumerated() where bucket.values[index] > 0 {
-                let bottom = stacked ? y(sum, left) : size.height
-                sum = stacked ? sum + bucket.values[index] : bucket.values[index]
-                let top = y(sum, left)
-                shapes[slot].bars.append((bucket.index, CGRect(x: stacked ? start : start + gap + CGFloat(slot) * (bar + gap), y: top,
-                                                               width: stacked ? width + 0.35 : bar, height: max(0.5, bottom - top))))
-            }
-        }
-        return shapes
-    }
-
-    private var weights: [Double] { mask.map { $0 ? 1 : 0 } }
+    var weights: [Double] { mask.map { $0 ? 1 : 0 } }
 }
 
 struct ChartPlot {
@@ -102,7 +68,8 @@ struct ChartPlot {
 
     let area: CGRect
     let plane: ChartPlane
-    let shapes: [ChartShape]
+    private let layout = ChartShapes()
+    private let shapes: [ChartShape]
     var slices: [ChartPieSlice] = []
     var leftTicks: [ChartYTick] = []
     var rightTicks: [ChartYTick] = []
@@ -121,24 +88,12 @@ struct ChartPlot {
             title = options.title.isEmpty ? selected.flatMap { index in state.zoom.map { ChartMath.formatDayTitle($0.x[index]) } } ?? Self.title(state) : options.title
             return
         }
-        let window = ChartMath.verticalScaleWindow(x: data.x, range: range, leadingInterval: ChartPlane.leading(data, type))
-        let limits = ChartMath.visibleYRange(data: data, type: type, visible: mask, window: window, dualAxis: options.dualAxis)
-        var left = ChartMath.verticalScale(range: limits.left, plotHeight: area.height, percent: type == .percent), right: ChartVerticalScale?
-        if let limit = limits.right {
-            let both = ChartMath.alignedVerticalScales(left: left, right: ChartMath.verticalScale(range: limit, plotHeight: area.height),
-                                                       leftVisible: mask.first ?? true, rightVisible: mask.dropFirst().first ?? true)
-            left = both.left
-            right = both.right
-        }
-        leftTicks = ChartMath.verticalTicks(scale: left, displayedRange: left.range, currency: options.currency)
-        if !options.currency.isEmpty, options.rate > 0 {
-            rightTicks = ChartMath.verticalTicks(scale: left, displayedRange: left.range, currency: options.currency, rate: options.rate)
-        } else if let right {
-            rightTicks = ChartMath.verticalTicks(scale: right, displayedRange: right.range)
-        }
+        let scales = ChartScales(data: data, type: type, options: options, visible: mask, range: range, plotHeight: area.height)
+        leftTicks = scales.leftTicks
+        rightTicks = scales.rightTicks
         xTicks = ChartMath.horizontalTicks(x: data.x, plotWidth: area.width, sideInset: area.minX, xFormat: options.xFormat, stepInterval: data.stepInterval, range: range, type: type)
-        plane = ChartPlane(data, type, size: area.size, range: range, left: left.range, right: right?.range, mask: mask)
-        shapes = data.isEmpty ? [] : plane.shapes()
+        plane = ChartPlane(data, type, size: area.size, range: range, left: scales.left.range, right: scales.right?.range, mask: mask)
+        shapes = data.isEmpty ? [] : plane.shapes(layout)
         title = options.title.isEmpty ? Self.title(state) : options.title
     }
 
@@ -146,25 +101,25 @@ struct ChartPlot {
         ChartMath.formatRangeTitle(x: state.data.x, range: state.range, xFormat: state.options.xFormat, stepInterval: state.data.stepInterval, type: state.shownType, dualAxis: state.options.dualAxis)
     }
 
+    func shapes(hovered: Int?) -> [ChartShape] {
+        guard let hovered, plane.type == .bars || plane.type == .stackedBars else { return shapes }
+        return plane.shapes(layout, hovered: hovered)
+    }
+
     func target(at p: CGPoint) -> Int? {
         let data = plane.data
         if plane.type == .pie {
-            let center = CGPoint(x: area.width / 2, y: area.height / 2)
-            return ChartMath.hitTestPie(point: CGPoint(x: p.x - area.minX, y: p.y - area.minY), center: center, radius: min(area.width, area.height) / 2, slices: slices)
+            let pie = ChartPieLayout(size: area.size)
+            return ChartMath.hitTestPie(point: CGPoint(x: p.x - area.minX, y: p.y - area.minY), center: pie.center, radius: pie.radius, slices: slices)
         }
         guard !data.isEmpty, area.insetBy(dx: -8, dy: 0).contains(p) else { return nil }
         return ChartMath.hitTestCartesian(x: data.x, range: plane.range, normalizedX: Double((p.x - area.minX) / area.width), stepInterval: data.stepInterval,
-                                          stepMidpointOffset: plane.type == .step && plane.right != nil, leadingInterval: ChartPlane.leading(data, plane.type))?.index
+                                          stepMidpointOffset: plane.type == .bars || plane.type == .stackedBars || (plane.type == .step && plane.right != nil),
+                                          leadingInterval: ChartPlane.leading(data, plane.type))?.index
     }
 }
 
 final class ChartState {
-    enum Drag {
-        case lower(offset: Double)
-        case upper(offset: Double)
-        case pan(from: ClosedRange<Double>, anchor: Double)
-    }
-
     private(set) var data = ChartData.empty
     private(set) var type = ChartType.line
     private(set) var options = ChartOptions()
@@ -179,7 +134,7 @@ final class ChartState {
     private var pickedSeries: [String]?
     private var overview: ClosedRange<Double>?
     private var zoomRange = 0.0...1.0
-    private var drag: Drag?
+    private var drag: ChartPreviewInteraction.Drag?
     private var drawn: (key: ChartPlot.Key, plot: ChartPlot)?
     private var small: (plane: ChartPlane, shapes: [ChartShape])?
 
@@ -261,73 +216,37 @@ final class ChartState {
         if let small, small.plane.size == size, small.plane.mask == mask { return small }
         let limits = ChartMath.visibleYRange(data: data, type: type, visible: mask, window: 0..<data.count, dualAxis: options.dualAxis)
         let plane = ChartPlane(data, type, size: size, range: 0...1, left: limits.left, right: limits.right, mask: mask, isPreview: true)
-        let made = (plane, plane.shapes())
+        let made = (plane, plane.shapes(ChartShapes()))
         small = made
         return made
     }
 
     func toggled(_ index: Int, alone: Bool) -> [String]? {
-        guard mask.indices.contains(index) else { return nil }
-        let only = mask[index] && mask.filter { $0 }.count == 1
-        if only, !alone { return nil }
-        let next = mask.indices.map { alone ? only || $0 == index : mask[$0] != ($0 == index) }
-        return ChartVisibility.visibleIds(series: data.series, mask: next)
+        guard case let .selected(_, ids) = ChartVisibility.legendChange(index: index, solo: alone, series: data.series, mask: mask) else { return nil }
+        return ids
     }
 
     static func preview(_ size: CGSize) -> CGRect { CGRect(x: 16, y: 1, width: max(1, size.width - 32), height: max(1, size.height - 2)) }
 
-    private func edges(_ area: CGRect) -> (low: CGFloat, high: CGFloat) {
-        (area.minX + CGFloat(range.lowerBound) * area.width, area.minX + CGFloat(range.upperBound) * area.width)
-    }
-
-    private func grip(_ x: CGFloat, _ area: CGRect) -> (lower: Bool, upper: Bool) {
-        guard zoom == nil, !options.paged else { return (false, false) }
-        let edges = edges(area)
-        return (abs(edges.low - x - 12.5) < 25, abs(edges.high - x + 12.5) < 25)
-    }
-
     func cursor(at p: CGPoint, in size: CGSize) -> String {
         let area = Self.preview(size)
         guard area.contains(p) else { return "" }
-        let grip = grip(p.x, area)
-        return grip.lower || grip.upper ? "resizeHorizontal" : "pointer"
+        switch ChartPreviewInteraction.hit(at: p.x, in: area, range: range, paged: zoom != nil || options.paged) {
+        case .lowerHandle, .upperHandle: return "resizeHorizontal"
+        case .pan, .recenter: return "pointer"
+        }
     }
 
     func press(at p: CGPoint, in size: CGSize, clicks: Int) -> ClosedRange<Double>? {
-        let area = Self.preview(size), at = Double((p.x - area.minX) / area.width)
         drag = nil
-        if clicks > 1, zoom == nil, !options.paged { return 0...1 }
-        let grip = grip(p.x, area), edges = edges(area)
-        if grip.upper {
-            drag = .upper(offset: at - range.upperBound)
-        } else if grip.lower {
-            drag = .lower(offset: at - range.lowerBound)
-        } else if p.x >= edges.low, p.x <= edges.high {
-            drag = .pan(from: range, anchor: at)
-        } else {
-            let next = moved(range, to: at - (range.upperBound - range.lowerBound) / 2)
-            drag = .pan(from: next, anchor: at)
-            return next
-        }
-        return nil
+        guard let start = ChartPreviewInteraction.begin(at: p.x, in: Self.preview(size), range: range, clicks: clicks, paged: zoom != nil || options.paged, pageCount: zoom?.count) else { return nil }
+        drag = start.drag
+        return start.range
     }
 
     func drag(to p: CGPoint, in size: CGSize) -> ClosedRange<Double>? {
         guard let drag else { return nil }
-        let area = Self.preview(size), at = Double((p.x - area.minX) / area.width), least = max(0.01, options.minRange)
-        let next: ClosedRange<Double>
-        switch drag {
-        case let .lower(offset): next = max(0, min(range.upperBound - least, at - offset))...range.upperBound
-        case let .upper(offset): next = range.lowerBound...min(1, max(range.lowerBound + least, at - offset))
-        case let .pan(from, anchor): next = moved(from, to: from.lowerBound + at - anchor)
-        }
-        return abs(next.lowerBound - range.lowerBound) > 1e-5 || abs(next.upperBound - range.upperBound) > 1e-5 ? next : nil
-    }
-
-    private func moved(_ range: ClosedRange<Double>, to start: Double) -> ClosedRange<Double> {
-        let span = range.upperBound - range.lowerBound, low = max(0, min(1 - span, start))
-        guard let zoom else { return low...(low + span) }
-        return ChartMath.pagedRange(index: ChartMath.pagedIndex(center: low + span / 2, count: zoom.count), count: zoom.count)
+        return ChartPreviewInteraction.continueDrag(drag, to: p.x, in: Self.preview(size), range: range, minRange: options.minRange, pageCount: zoom?.count)
     }
 }
 

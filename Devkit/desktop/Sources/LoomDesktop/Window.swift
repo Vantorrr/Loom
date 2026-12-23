@@ -14,6 +14,7 @@ enum Desktop {
         steps = options.steps
         let width = Float(screen.initialSize.width), height = Float(screen.initialSize.height)
         listen()
+        GlassHost.capturing = options.shot != nil
         if let shot = options.shot {
             #if LOOM_CAPTURE
             return loom_host_capture(shot, width, height, Float(options.scale), { frame($0, $1, $2, $3) }, { mouse($0, $1, $2, $3, $4, $5) },
@@ -85,6 +86,8 @@ func listen() {
     loom_host_access { id, part, action, value, text in
         Desktop.screen?.perform(id, part: part, action: action, value: value, text: String(cString: text))
     }
+    loom_host_on_glide { Desktop.screen?.glide(CGPoint(x: Double($0), y: Double($1)), dx: Double($2), dy: Double($3)) ?? false }
+    loom_host_on_lift { Desktop.screen?.lift() ?? false }
     loom_host_on_pinch { kind, x, y, magnification in
         guard let phase = Screen.Pinch(rawValue: kind) else { return }
         Desktop.screen?.pinch(CGPoint(x: Double(x), y: Double(y)), by: Double(magnification), phase)
@@ -101,8 +104,12 @@ func perform(_ step: Options.Step) {
     case let .select(from, to, clicks):
         for (kind, p) in [(0, from), (1, from), (3, to), (2, to)] as [(UInt32, CGPoint)] { loom_host_send_mouse(kind, Float(p.x), Float(p.y), false, clicks) }
     case let .menu(x, y): press(x, y, true)
+    case let .mouse(kind, x, y):
+        if kind == 1 { loom_host_send_mouse(0, Float(x), Float(y), false, 1) }
+        loom_host_send_mouse(kind, Float(x), Float(y), false, 1)
     case let .hover(x, y): loom_host_send_mouse(0, Float(x), Float(y), false, 1)
     case let .scroll(x, y, dx, dy): loom_host_send_scroll(Float(x), Float(y), Float(dx), Float(dy))
+    case let .swipe(x, y, dx): loom_host_send_swipe(Float(x), Float(y), Float(dx))
     case let .pinch(x, y, scale): loom_host_send_pinch(Float(x), Float(y), Float(scale))
     case let .type(text): for character in text { _ = loom_host_send_key(String(character), true) }
     case let .preedit(text, start, end): loom_host_send_text(1, text, start, end)

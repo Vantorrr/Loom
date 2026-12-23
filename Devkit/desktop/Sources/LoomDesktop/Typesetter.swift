@@ -27,9 +27,12 @@ final class TextBlock {
     let height: Double
     let ascent: Double
     let descent: Double
+    private let indent: Double
     var stamp = 0
 
     fileprivate init(_ key: Typesetter.Key) {
+        let indent = min(key.indent, max(0, key.width - 1))
+        self.indent = indent
         loom_text_begin()
         for span in key.spans {
             if let width = span.attachment {
@@ -39,14 +42,14 @@ final class TextBlock {
                                span.ink.packed, span.background.packed, Float(span.kern))
             }
         }
-        id = loom_text_end(Float(key.width), UInt32(max(0, key.limit)), key.truncation, Float(key.indent))
+        id = loom_text_end(Float(key.width), UInt32(max(0, key.limit)), key.truncation, Float(indent))
         ascent = Double(loom_text_ascent(id))
         descent = Double(loom_text_descent(id))
         lines = Int(loom_text_lines(id))
         truncated = loom_text_truncated(id)
         let id = id, ascent = ascent, descent = descent
         widths = (0..<lines).map { Double(loom_text_line_width(id, UInt32($0))) }
-        let widest = (widths.max() ?? 0).rounded(.up)
+        let widest = max(indent + (widths.first ?? 0), widths.dropFirst().max() ?? 0).rounded(.up)
         if let line = key.lineHeight {
             height = line
             let first: Double = (line - ascent - descent) / 2 + ascent
@@ -75,10 +78,11 @@ final class TextBlock {
 
     func lead(_ line: Int, width: Double, align: Align) -> Double {
         guard widths.indices.contains(line) else { return 0 }
+        let start = line == 0 ? indent : 0
         switch align {
-        case .center: return max(0, ((width - widths[line]) / 2).rounded())
-        case .end: return max(0, width - widths[line])
-        default: return 0
+        case .center: return start + max(0, ((width - start - widths[line]) / 2).rounded())
+        case .end: return max(start, width - widths[line])
+        default: return start
         }
     }
 
@@ -126,9 +130,14 @@ final class Typesetter: TextMeasurer, LoomSpanTextLayout {
     let images: Images
     let spoilers = Spoilers()
     var rects: (TextBlock, Mark, (Int) -> CGPoint) -> [CGRect] = { $0.rects($1.start, $1.end, origin: $2) }
+    var edges: (TextBlock, [Int]) -> [Double]? = { block, bytes in
+        guard block.lines == 1, !block.truncated else { return nil }
+        let end = block.end(0)
+        return bytes.map { $0 == end ? block.widths[0] : block.x(0, $0) }
+    }
     private var blocks: [Key: TextBlock] = [:]
     private var frame = 0
-    private var waiting: [ObjectIdentifier: Element] = [:]
+    private var waiting: [ObjectIdentifier: (element: Element, images: Set<String>)] = [:]
 
     init(palette: Palette, images: Images) {
         self.palette = palette
@@ -136,7 +145,7 @@ final class Typesetter: TextMeasurer, LoomSpanTextLayout {
     }
 
     func sweep() {
-        for (key, element) in waiting where !images.loading(element.style.image) {
+        for (key, (element, names)) in waiting where !names.allSatisfy(images.loading) {
             element.invalidateLayout()
             waiting[key] = nil
         }
@@ -164,7 +173,8 @@ final class Typesetter: TextMeasurer, LoomSpanTextLayout {
 
     func content(_ e: Element, drawing: Bool = false) -> Content {
         let s = e.style
-        let spec = e.effectiveFont
+        var spec = e.effectiveFont
+        if !s.counter.isEmpty, spec.monospaced != true { spec.digits = true }
         let base = palette.ink(e.effectiveForeground, "text")
         var flags: UInt32 = 0
         if s.underline { flags |= 2 }
@@ -174,12 +184,11 @@ final class Typesetter: TextMeasurer, LoomSpanTextLayout {
         let parsed = s.markdown.isEmpty && s.spans.isNull ? nil : e.textRuns
         let shown = drawing || parsed?.hasSpoiler == true ? spoilers.shown(e, parsed, drawing: drawing) : 0
         if let parsed, !parsed.isPlain, !parsed.string.isEmpty {
-            var rich = content(parsed.rich, spec, base, flags, kern: Double(s.kerning), link: s.markdownLinkInk, shown: shown)
+            var rich = content(parsed.rich, spec, base, flags, kern: Double(s.kerning), link: s.markdownLinkInk, shown: shown, for: e)
             rich.lineHeight = lineHeight
             return rich
         }
-        var text = parsed?.string ?? s.rawText
-        if text.isEmpty, !s.counter.isEmpty { text = s.counter + (s.counterCount ?? "") }
+        let text = parsed?.string ?? s.rawText
         let span = Span(text: text.isEmpty ? "\u{200b}" : text, face: face, flags: flags, kern: Double(s.kerning))
         return Content(spans: [span], marks: [], tint: base, lineHeight: lineHeight)
     }
@@ -193,7 +202,7 @@ final class Typesetter: TextMeasurer, LoomSpanTextLayout {
         return (made.size, made.lines)
     }
 
-    private func content(_ rich: LoomRichText, _ spec: FontSpec, _ base: Ink, _ flags: UInt32, kern: Double, link: ColorRef?, shown: Double) -> Content {
+    private func content(_ rich: LoomRichText, _ spec: FontSpec, _ base: Ink, _ flags: UInt32, kern: Double, link: ColorRef?, shown: Double, for element: Element? = nil) -> Content {
         let source = Array(rich.string.utf16)
         var spans: [Span] = [], marks: [Mark] = []
         var offset = 0
@@ -215,7 +224,7 @@ final class Typesetter: TextMeasurer, LoomSpanTextLayout {
             var mark = Mark(start: offset, end: offset + piece.utf8.count, link: run.link, spoiler: run.spoiler, shown: run.spoiler ? shown * shown * (3 - 2 * shown) : 1)
             if let image = run.image ?? run.emoji {
                 mark.image = image
-                span.attachment = run.image.flatMap { images.size($0) }.map { Double($0.width) } ?? (face.size * 1.25).rounded(.up)
+                span.attachment = run.image.flatMap { size($0, for: element) }.map { Double($0.width) } ?? (face.size * 1.25).rounded(.up)
             }
             if run.spoiler {
                 span.background = span.background.faded(mark.shown)
@@ -277,12 +286,15 @@ final class Typesetter: TextMeasurer, LoomSpanTextLayout {
         return (height - sample.size.height) / 2 + CGFloat(sample.baselines.first ?? 0)
     }
 
+    private func size(_ image: String, for element: Element?) -> CGSize? {
+        if let size = images.size(image) { return size }
+        if let element, images.loading(image) { waiting[ObjectIdentifier(element), default: (element, [])].images.insert(image) }
+        return nil
+    }
+
     func imageSize(_ element: Element) -> CGSize {
         let s = element.style
-        if s.width == nil, s.height == nil, !s.image.isEmpty {
-            if let size = images.size(s.image) { return size }
-            if images.loading(s.image) { waiting[ObjectIdentifier(element)] = element }
-        }
+        if s.width == nil, s.height == nil, !s.image.isEmpty, let size = size(s.image, for: element) { return size }
         let side = CGFloat(palette.face(element.effectiveFont).size)
         let w = s.width.flatMap { $0.isFinite ? $0 : nil }, h = s.height.flatMap { $0.isFinite ? $0 : nil }
         return CGSize(width: w ?? h ?? side + 4, height: h ?? w ?? side + 4)
@@ -293,6 +305,11 @@ final class Typesetter: TextMeasurer, LoomSpanTextLayout {
         switch element.kind {
         case .segments:
             let titles = SegmentOption.read(s.steps)
+            if GlassSetting.active == .gpui, !s.disabled, !titles.isEmpty, let size = MetalGlassSegmentSize(name: s.glassSize) {
+                let face = Face(family: Palette.system, size: MetalGlassSegmentedLayout.fontSize, weight: 400)
+                let layout = MetalGlassSegmentedLayout(labels: titles.map(\.title), advances: titles.map { Double(line($0.title, face, Ink(0, 0, 0)).size.width) }, size: size)
+                return maxWidth.isFinite ? CGSize(width: min(layout.controlSize.width, maxWidth), height: layout.controlSize.height) : layout.controlSize
+            }
             let height: CGFloat = s.compact ? 30 : 40
             let face = palette.face(element.effectiveFont)
             let needed = titles.reduce(6.0) { $0 + Double(line($1.title, face, Ink(0, 0, 0)).size.width) + 32 }

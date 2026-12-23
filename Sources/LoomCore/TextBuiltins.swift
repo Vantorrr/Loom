@@ -311,14 +311,15 @@ public enum LoomText {
     static func search(_ text: Span<UInt8>, _ part: Span<UInt8>) -> Bool { find(text, part) != nil }
 
     @available(macOS 26, *)
-    static func find(_ text: Span<UInt8>, _ part: Span<UInt8>) -> Int? {
+    static func find(_ text: Span<UInt8>, _ part: Span<UInt8>, from start: Int = 0) -> Int? {
         let length = part.count
-        guard length <= text.count else { return nil }
-        guard length > 0 else { return 0 }
+        guard start >= 0, start <= text.count, length <= text.count - start else { return nil }
+        guard length > 0 else { return start }
         let first = part[0]
-        var i = 0
+        var i = start
         let last = text.count - length
-        var remaining = text.count <= Int.max / 2 ? max(text.count * 2, 256) : Int.max
+        let spanCount = text.count - start
+        var remaining = spanCount <= Int.max / 2 ? max(spanCount * 2, 256) : Int.max
         while i <= last {
             if text[i] == first {
                 var k = 1
@@ -330,6 +331,40 @@ public enum LoomText {
             i += 1
         }
         return nil
+    }
+
+    static func substring(_ text: String, from: Int, to: Int?) -> String {
+        let from = Swift.max(0, from)
+        let bytes = text.utf8
+        if from == 0, to == 1 {
+            var iterator = bytes.makeIterator()
+            if let first = iterator.next(), first < 0x80, first != 13 {
+                if let second = iterator.next() {
+                    if second < 0x80 { return String(UnicodeScalar(first)) }
+                } else {
+                    return text
+                }
+            }
+        }
+        if isPlain(text) {
+            let count = bytes.count
+            guard from < count else { return "" }
+            let stop = to.map { Swift.min(count, Swift.max(from, $0)) } ?? count
+            if stop == from { return "" }
+            if from == 0, stop == count { return text }
+            let start = bytes.index(bytes.startIndex, offsetBy: from)
+            let end = bytes.index(start, offsetBy: stop - from)
+            return String(text[start..<end])
+        }
+        guard let start = text.index(text.startIndex, offsetBy: from, limitedBy: text.endIndex) else {
+            return ""
+        }
+        guard let to else {
+            return String(text[start...])
+        }
+        let length = Swift.max(from, to) - from
+        let end = text.index(start, offsetBy: length, limitedBy: text.endIndex) ?? text.endIndex
+        return String(text[start..<end])
     }
 
     static func search(_ text: String.UTF8View, _ part: String.UTF8View) -> Bool {
@@ -407,6 +442,10 @@ private enum LoomLinkDetector {
     static let allowedSchemes: Set<String> = ["http", "https", "ftp", "tg", "mailto"]
     static let alphanumeric = CharacterSet.alphanumerics
 
+    static func continuesHashtag(_ scalar: UnicodeScalar) -> Bool {
+        alphanumeric.contains(scalar) && !scalar.properties.isDefaultIgnorableCodePoint && scalar.properties.generalCategory != .enclosingMark
+    }
+
     static func rawRanges(in text: String, mentions: Bool, hashtags: Bool, commands: Bool, dotInMention: Bool) -> [NSRange] {
         let utf16 = Array(text.utf16)
         let length = utf16.count
@@ -427,7 +466,7 @@ private enum LoomLinkDetector {
                 digitsInRow = 0
             }
             if c == 58 {
-                schemeSequence = schemeSequence == 0 ? 1 : 0
+                schemeSequence = 1
             } else if c == 47 {
                 if commands || schemeSequence == 2 { containsSomething = true; break }
                 schemeSequence = schemeSequence == 1 ? 2 : 0
@@ -455,12 +494,25 @@ private enum LoomLinkDetector {
         #else
         results.append(contentsOf: LoomLinkScanner.ranges(in: utf16))
         #endif
+        let connectRanges = tonConnectRegex?.matches(in: text, options: [], range: full).map(\.range) ?? []
+        var connectCoverage = IndexSet()
+        if !connectRanges.isEmpty {
+            let detectedCoverage = results.reduce(into: IndexSet()) { coverage, range in
+                coverage.insert(integersIn: range.location ..< range.upperBound)
+            }
+            for range in connectRanges {
+                let span = range.location ..< range.upperBound
+                if !detectedCoverage.intersects(integersIn: span), LoomLinkScanner.hasCompleteLinkTail(utf16, in: span) {
+                    connectCoverage.insert(integersIn: span)
+                }
+            }
+        }
         tonRegex?.enumerateMatches(in: text, options: [], range: full) { match, _, _ in
-            if let match { results.append(match.range) }
+            if let range = match?.range, !connectCoverage.contains(integersIn: range.location ..< range.upperBound) {
+                results.append(range)
+            }
         }
-        tonConnectRegex?.enumerateMatches(in: text, options: [], range: full) { match, _, _ in
-            if let match { results.append(match.range) }
-        }
+        results.append(contentsOf: connectRanges)
         if mentions || hashtags || commands {
             var mentionStart = -1
             var hashtagStart = -1
@@ -482,7 +534,7 @@ private enum LoomLinkDetector {
                             mentionStart = -1
                         }
                     } else if hashtagStart != -1 {
-                        if c == 32 || (!alphanumeric.contains(scalar) && c != 95) {
+                        if c == 32 || (!continuesHashtag(scalar) && c != 95) {
                             if i > hashtagStart + 1 {
                                 results.append(NSRange(location: hashtagStart, length: i - hashtagStart))
                             }

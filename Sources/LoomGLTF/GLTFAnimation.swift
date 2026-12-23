@@ -204,30 +204,46 @@ struct GLTFAnimationSet {
 
     static func unionTimes(_ samplers: [GLTFSamplerData], maxKeys: Int) -> [Float] {
         var ts: [Float] = []
-        var cubic = false
+        var stepTimes: Set<Float> = []
+        let cubics = samplers.filter { $0.interpolation == .cubic }
         for s in samplers {
             ts.append(contentsOf: s.times)
-            if s.interpolation == .cubic { cubic = true }
             if s.interpolation == .step, s.times.count > 1 {
                 for k in 1 ..< s.times.count {
                     let gap = s.times[k] - s.times[k - 1]
                     guard gap > 0 else { continue }
                     let stepTime = s.times[k]
                     ts.append(min(stepTime.nextDown, stepTime - min(1e-4, gap * 0.5)))
+                    if stepTime - s.times[0] > 1e-6 { stepTimes.insert(stepTime) }
                 }
             }
         }
         guard !ts.isEmpty else { return [] }
         ts.sort()
         var unique: [Float] = []
-        unique.reserveCapacity(ts.count * (cubic ? 2 : 1))
-        for t in ts where unique.isEmpty || t - unique[unique.count - 1] > 1e-6 { unique.append(t) }
-        if cubic && unique.count > 1 {
+        unique.reserveCapacity(ts.count)
+        var clusterStart = ts[0]
+        for t in ts {
+            if unique.isEmpty || t - clusterStart > 1e-6 {
+                unique.append(t)
+                clusterStart = t
+            } else if stepTimes.contains(t) {
+                unique[unique.count - 1] = t
+            }
+        }
+        if !cubics.isEmpty && unique.count > 1 {
             var dense: [Float] = []
             dense.reserveCapacity(unique.count * 2)
+            var lowerKeys = [Int](repeating: 0, count: cubics.count)
             for i in 0 ..< unique.count - 1 {
-                dense.append(unique[i])
-                dense.append((unique[i] + unique[i + 1]) * 0.5)
+                let start = unique[i], end = unique[i + 1]
+                var pieces = 2
+                for (c, s) in cubics.enumerated() {
+                    pieces = max(pieces, cubicPieces(s, from: start, to: end, lowerKey: &lowerKeys[c]))
+                }
+                for piece in 0 ..< pieces {
+                    dense.append(start + (end - start) * (Float(piece) / Float(pieces)))
+                }
             }
             dense.append(unique[unique.count - 1])
             unique = dense
@@ -237,6 +253,27 @@ struct GLTFAnimationSet {
             unique = (0 ..< maxKeys).map { lo + (hi - lo) * Float($0) / Float(maxKeys - 1) }
         }
         return unique
+    }
+
+    private static func cubicPieces(_ s: GLTFSamplerData, from start: Float, to end: Float, lowerKey: inout Int) -> Int {
+        let middle = start + (end - start) * 0.5
+        while lowerKey + 1 < s.times.count && s.times[lowerKey + 1] <= middle { lowerKey += 1 }
+        guard lowerKey + 1 < s.times.count, s.times[lowerKey] <= middle else { return 1 }
+        let span = s.times[lowerKey + 1] - s.times[lowerKey]
+        let entry = lowerKey * 3 * s.comps
+        var bend: Float = 0
+        var reach: Float = 0
+        for c in 0 ..< s.comps {
+            let from = s.values[entry + s.comps + c], to = s.values[entry + 4 * s.comps + c]
+            let leaving = span * s.values[entry + 2 * s.comps + c], arriving = span * s.values[entry + 3 * s.comps + c]
+            let move = to - from
+            bend = max(bend, abs(6 * move - 4 * leaving - 2 * arriving), abs(6 * move - 2 * leaving - 4 * arriving))
+            reach = max(reach, abs(move), abs(leaving), abs(arriving))
+        }
+        guard reach > 0, bend.isFinite, reach.isFinite else { return 1 }
+        let maxDeviation: Float = 0.01
+        let share = min(1, (end - start) / span)
+        return Int((share * (bend / (8 * maxDeviation * reach)).squareRoot()).rounded(.up))
     }
 
     private static func sampleAscending(_ s: GLTFSamplerData, at t: Float, lowerKey: inout Int) -> GF4 {

@@ -31,6 +31,13 @@ private final class ManualClock {
 }
 
 final class TimeSourceTests: XCTestCase {
+    func testMediaTimeUsesTheTraceClockInSeconds() throws {
+        let before = Double(LoomTraceClock.uptimeNanoseconds()) / 1_000_000_000
+        let now = try XCTUnwrap(LoomLibraries.standard.callPure("time.media", []).asDouble)
+        XCTAssertGreaterThanOrEqual(now, before)
+        XCTAssertLessThanOrEqual(now, Double(LoomTraceClock.uptimeNanoseconds()) / 1_000_000_000)
+    }
+
     func testTickCountsToItsLimitAndStops() throws {
         let clock = ManualClock()
         LoomStandardLibrary.clockFactory = clock.make
@@ -255,6 +262,73 @@ final class SourceRestartTests: XCTestCase {
         let r = LoomRuntime(document: doc, libraries: .standard, trust: .untrusted)
         r.activateSources()
         XCTAssertEqual(r.value(of: "ms"), .int(0))
+        r.stopSources()
+    }
+
+    func testFrameSourceResumeClampsLargeAndNonFiniteElapsedValues() throws {
+        let doc = try LoomCompiler.compile("""
+        import time
+        state on = true
+        state ms = 0 from time.frame(60, 0, on)
+        on bump() { ms = pow(10, 20); on = false }
+        on inf() { ms = pow(10, 308) * 2; on = false }
+        on resume() { on = true }
+        Text("\\(ms)")
+        """, libraries: .standard, trust: .untrusted)
+        let host = FrameHost()
+        let r = LoomRuntime(document: doc, libraries: .standard, trust: .untrusted)
+        r.delegate = host
+        r.activateSources()
+        XCTAssertTrue(r.handle("bump"))
+        _ = r.flush()
+        XCTAssertTrue(r.handle("resume"))
+        _ = r.flush()
+        host.ticks.last?(1.0 / 60)
+        _ = r.flush()
+        XCTAssertEqual(r.value(of: "ms"), .int(Int.max))
+
+        XCTAssertTrue(r.handle("inf"))
+        _ = r.flush()
+        XCTAssertTrue(r.handle("resume"))
+        _ = r.flush()
+        host.ticks.last?(0.05)
+        _ = r.flush()
+        XCTAssertEqual(r.value(of: "ms"), .int(50))
+        r.stopSources()
+    }
+
+    func testTickSourceResumeAtIntMaxStopsWithoutOverflowing() throws {
+        let clock = ManualClock()
+        LoomStandardLibrary.clockFactory = clock.make
+        defer { LoomStandardLibrary.clockFactory = nil }
+        let doc = try LoomCompiler.compile("""
+        import time
+        state on = true
+        state t = 0 from time.tick(33, 0, 0, on)
+        on bumpMax() { t = parseInt("9223372036854775807"); on = false }
+        on bumpNearMax() { t = parseInt("9223372036854775806"); on = false }
+        on resume() { on = true }
+        Text("\\(t)")
+        """, libraries: .standard, trust: .untrusted)
+        let r = LoomRuntime(document: doc, libraries: .standard, trust: .untrusted)
+        r.activateSources()
+        XCTAssertTrue(r.handle("bumpMax"))
+        _ = r.flush()
+        XCTAssertTrue(r.handle("resume"))
+        _ = r.flush()
+        clock.tickUnaligned()
+        _ = r.flush()
+        XCTAssertEqual(r.value(of: "t"), .int(Int.max))
+        XCTAssertTrue(clock.entries.allSatisfy(\.cancelled))
+
+        XCTAssertTrue(r.handle("bumpNearMax"))
+        _ = r.flush()
+        XCTAssertTrue(r.handle("resume"))
+        _ = r.flush()
+        clock.tickUnaligned()
+        _ = r.flush()
+        XCTAssertEqual(r.value(of: "t"), .int(Int.max))
+        XCTAssertTrue(clock.entries.allSatisfy(\.cancelled))
         r.stopSources()
     }
 }

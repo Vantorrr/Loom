@@ -129,6 +129,33 @@ final class CompilerSymbolScanTests: XCTestCase {
         }
     }
 
+    func testHoverFindsATimerHandleInsideItsOwnBody() throws {
+        let source = """
+        state ticks = 0
+        on start(delay) {
+            let ticker = every(1) {
+                ticks += 1
+                if ticks > 3 { ticker.cancel() }
+            }
+            let delay = after(delay + 1) { delay.cancel() }
+        }
+        Text("")
+        """
+        _ = try LoomCompiler.compile(source)
+        let text = source as NSString
+        let data = LoomCompletionData()
+        for (reference, declaration, name) in [
+            ("ticker.cancel()", "ticker = every", "ticker"),
+            ("delay + 1", "delay) {", "delay"),
+            ("delay.cancel()", "delay = after", "delay"),
+        ] {
+            let use = text.range(of: reference).location
+            let definition = text.range(of: declaration).location
+            let hover = try XCTUnwrap(LoomCompletion.documentation(source, at: use + 1, data: data), reference)
+            XCTAssertEqual(hover.doc.sourceLocation, .document(NSRange(location: definition, length: name.utf16.count)), reference)
+        }
+    }
+
     func testLocalVisibilityAcrossCompletedNestedSiblingAndOpenScopes() throws {
         let source = """
         state entries: [string] = ["A"]
@@ -419,6 +446,42 @@ final class CompilerSymbolScanTests: XCTestCase {
                 XCTAssertEqual(result.items.map(\.label), ["seconds"], declaration)
             }
         }
+    }
+
+    func testCompletionOffersEnumCasesWithoutTheirPayloadTypes() {
+        let selection = """
+        import parts from "./parts.loom"
+        type Ticket { title: string }
+        enum Selection { empty, date(date), ticket(Ticket?), tile(parts.Tile), notes([string: Ticket]), closed }
+
+        """
+        let selectionCases = ["empty", "date", "ticket", "tile", "notes", "closed"]
+        for (source, cases) in [
+            (selection + "Text(Selection.", selectionCases),
+            (selection + "state selection: Selection = .", selectionCases),
+            ("enum Tab { all, unread(int, archived }\nText(Tab.", ["all", "unread", "archived"]),
+            ("enum Tab { all, unread(int) archived }\nText(Tab.", ["all", "unread", "archived"]),
+        ] {
+            let completion = LoomCompletion.complete(source, cursor: source.utf16.count, data: LoomCompletionData())
+            XCTAssertEqual(completion.items.map(\.label), cases, source)
+        }
+    }
+
+    func testHoverAndLibraryBrowserListEnumCasesWithoutTheirPayloadTypes() {
+        let source = """
+        type Ticket { title: string }
+        enum Selection { empty, ticket(Ticket) }
+        state selection: Selection = Selection.Ticket
+        """
+        let text = source as NSString
+        let data = LoomCompletionData()
+        let summary = "Document enum with cases: empty, ticket."
+        let name = text.range(of: "Selection =").location
+        XCTAssertEqual(LoomCompletion.documentation(source, at: name, data: data)?.doc.summary, summary)
+        let browser = LoomCompletion.browserSections(source: source, data: data).flatMap(\.items)
+        XCTAssertEqual(browser.first { $0.name == "Selection" }?.summary, summary)
+        let payloadType = NSMaxRange(text.range(of: "Selection.Ticket")) - 1
+        XCTAssertNotEqual(LoomCompletion.documentation(source, at: payloadType, data: data)?.doc.kind, .enumCase)
     }
 
     func testMemberProbeRequiresTheSameBytesOffsetAndCompilerInputs() {

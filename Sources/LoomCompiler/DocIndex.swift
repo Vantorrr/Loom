@@ -170,6 +170,7 @@ public enum LoomDocText {
         query.split(whereSeparator: { $0 == " " || $0 == "," || $0 == "\n" }).compactMap { piece in
             var name = piece.trimmingCharacters(in: CharacterSet(charactersIn: "`'\"()[]{}:;?!"))
             if name.hasPrefix(".") { name.removeFirst() }
+            while name.hasSuffix(".") { name.removeLast() }
             if let paren = name.firstIndex(of: "(") { name = String(name[..<paren]) }
             return name.count >= 2 ? name.lowercased() : nil
         }
@@ -208,7 +209,7 @@ public enum LoomDocText {
         var best = ""
         var bestScore = -1
         var fence = false
-        for line in text.components(separatedBy: "\n") {
+        for line in markdownLines(text) {
             if line.hasPrefix("```") { fence.toggle(); continue }
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             guard !trimmed.isEmpty, !trimmed.hasPrefix("#"), !trimmed.hasPrefix("|---") else { continue }

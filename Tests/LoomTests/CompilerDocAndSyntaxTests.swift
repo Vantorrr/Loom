@@ -25,6 +25,31 @@ final class CompilerDocAndSyntaxTests: XCTestCase {
         }
     }
 
+    func testTilemapLayersKeepTheirBlankEdgeRows() throws {
+        let document = try LoomCompiler.compile(#"""
+        tilemap level(tileset: "tiles.png", tile: [8, 8], columns: 1, legend: ["#": 0], markers: ["P": "player"], layers: ["back": """
+        ##
+        ##
+        ##
+        """, "front": """
+
+        P#
+
+        """])
+        Tilemap("level")
+        """#)
+        let prop = try XCTUnwrap(document.nodes.flatMap(\.props).first { $0.key == .game })
+        guard case let .constant(.record(game)) = prop.value else { return XCTFail("expected tilemap") }
+        let map = try XCTUnwrap(LoomGameValues.tilemap(game["map"])).map
+        XCTAssertEqual(map.width, 2)
+        XCTAssertEqual(map.height, 3)
+        let front = try XCTUnwrap(map.layers.first { $0.name == "front" })
+        XCTAssertEqual(front.gids, [0, 0, 0, 1, 0, 0])
+        XCTAssertEqual(map.objects.count, 1)
+        XCTAssertEqual(map.objects[0].x, 0)
+        XCTAssertEqual(map.objects[0].y, 8)
+    }
+
     func testIntegerValuesAndLocationsAcrossLexerStorageModes() throws {
         let input = "0, 007, 999999999999999, 1000000000000000, 9007199254740993, 1_024, 12.5, 05%, 7%3"
         let values: [Value] = [
@@ -112,6 +137,30 @@ final class CompilerDocAndSyntaxTests: XCTestCase {
             return .record(["b": .int(2), "a": .int(1)])
         }
         XCTAssertEqual(message, "meta == [\"a\": 1]: meta is [a: 1, b: 2] and [\"a\": 1] is [a: 1]")
+    }
+
+    func testFixtureLogicalOperatorsReturnTheirOperandsLikeADocument() throws {
+        let slots: [String: Value] = ["nick": "", "name": "Ada", "retries": 0]
+        for (source, expected) in [
+            ("nick || name", Value.string("Ada")), ("name || nick", "Ada"), ("nick || retries", 0),
+            ("nick && name", ""), ("retries && name", 0), ("name && nick", ""), ("name && retries || 3", 3)
+        ] {
+            let value = try LoomFixtureExpression.parse(source).evaluate { _, arguments in
+                arguments.first.flatMap { slots[$0.text] } ?? .null
+            }
+            XCTAssertEqual(value, expected, source)
+            let document = try LoomCompiler.compile("""
+            state nick = ""
+            state name = "Ada"
+            state retries = 0
+            state result = nil
+            on evaluate() { result = \(source) }
+            Text("")
+            """)
+            let runtime = LoomRuntime(document: document)
+            XCTAssertTrue(runtime.handle("evaluate"))
+            XCTAssertEqual(runtime.value(of: "result"), expected, source)
+        }
     }
 
     func testShaderValueDiagnosticsAndValidCompilation() throws {

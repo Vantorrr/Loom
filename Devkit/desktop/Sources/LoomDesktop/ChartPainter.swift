@@ -2,15 +2,17 @@ import CLoomHost
 import Foundation
 import LoomCore
 
-extension Painter {
-    private static let series: [UInt32] = [0x3497ed, 0xf34c44, 0x4bd964, 0xfac737, 0xaf52de, 0xff9500, 0x30b0c7, 0xff2d55]
+private extension Ink {
+    init(_ tint: ChartTint) { self.init(rgb: tint.rgb, tint.alpha) }
+}
 
+extension Painter {
     private func pick(_ light: UInt32, _ lightAlpha: Double, _ dark: UInt32, _ darkAlpha: Double) -> Ink { palette.isDark ? Ink(rgb: dark, darkAlpha) : Ink(rgb: light, lightAlpha) }
 
-    private var axisInk: Ink { pick(0x182d3b, 0.35, 0xbacce1, 0.45) }
+    private func tint(_ color: KeyPath<ChartColors, ChartTint>) -> Ink { Ink(ChartColors(dark: palette.isDark)[keyPath: color]) }
 
     private func ink(_ series: ChartSeries, _ index: Int) -> Ink {
-        (palette.isDark ? palette.ink(series.darkColor) : nil) ?? palette.ink(series.color) ?? Ink(rgb: Self.series[index % Self.series.count])
+        (palette.isDark ? palette.ink(series.darkColor) : nil) ?? palette.ink(series.color) ?? Ink(ChartColors.fallbackSeries(index))
     }
 
     private func label(_ text: String, _ size: Double, _ weight: String, _ ink: Ink, tabular: Bool = false) -> TextBlock {
@@ -25,49 +27,44 @@ extension Painter {
         put(block, c, x: bounds.midX - block.size.width / 2, y: bounds.midY - block.size.height / 2)
     }
 
-    private func trace(_ points: [CGPoint], _ c: Canvas) {
+    private func trace(_ shape: ChartTrace, _ c: Canvas) {
         loom_path_begin()
-        for (i, p) in points.enumerated() { if i == 0 { c.move(Double(p.x), Double(p.y)) } else { c.line(Double(p.x), Double(p.y)) } }
-    }
-
-    private func trace(_ rects: [CGRect], _ c: Canvas) {
-        loom_path_begin()
-        for r in rects {
-            c.move(Double(r.minX), Double(r.minY))
-            c.line(Double(r.maxX), Double(r.minY))
-            c.line(Double(r.maxX), Double(r.maxY))
-            c.line(Double(r.minX), Double(r.maxY))
-            loom_path_close()
-        }
-    }
-
-    private func paint(_ shape: ChartShape, _ plane: ChartPlane, _ c: Canvas, hovered: Int? = nil) {
-        let ink = ink(plane.data.series[shape.series], shape.series).faded(c.alpha)
-        guard plane.type == .line || plane.type == .area || plane.type == .step else {
-            if shape.points.isEmpty {
-                guard !shape.bars.isEmpty else { return }
-                trace(shape.bars.map(\.rect), c)
-                loom_path_fill(ink.faded(hovered == nil ? 1 : 0.5).packed, false)
-                let lit = shape.bars.filter { $0.index == hovered }.map(\.rect)
-                guard !lit.isEmpty else { return }
-                trace(lit, c)
-            } else {
-                trace(shape.points, c)
+        switch shape {
+        case let .line(points), let .polygon(points):
+            for (i, p) in points.enumerated() { if i == 0 { c.move(Double(p.x), Double(p.y)) } else { c.line(Double(p.x), Double(p.y)) } }
+            if case .polygon = shape { loom_path_close() }
+        case let .bars(rects):
+            for r in rects {
+                c.move(Double(r.minX), Double(r.minY))
+                c.line(Double(r.maxX), Double(r.minY))
+                c.line(Double(r.maxX), Double(r.maxY))
+                c.line(Double(r.minX), Double(r.maxY))
                 loom_path_close()
             }
-            return loom_path_fill(ink.packed, false)
         }
-        let points = shape.points, step = plane.type == .step
-        if plane.type == .area, !plane.isPreview, let first = points.first, let last = points.last, let top = points.map(\.y).min(), top < plane.size.height {
-            trace(points + [CGPoint(x: last.x, y: plane.size.height), CGPoint(x: first.x, y: plane.size.height)], c)
-            loom_path_close()
+    }
+
+    private func paint(_ shape: ChartShape, _ plane: ChartPlane, _ c: Canvas, highlighting: Bool = false) {
+        let ink = ink(plane.data.series[shape.seriesIndex], shape.seriesIndex).faded(c.alpha)
+        let paint = ChartSeriesPaint(type: plane.type, weight: plane.weights[shape.seriesIndex], highlighting: highlighting)
+        if let fillOpacity = paint.fillOpacity, let underlay = shape.underlay, case let .polygon(points) = underlay,
+           let top = points.map(\.y).min(), top < plane.size.height {
+            trace(underlay, c)
             loom_gradient(180)
-            loom_gradient_stop(0, ink.faded(0.28 * Double(1 - max(0, top) / plane.size.height)).packed)
+            loom_gradient_stop(0, ink.faded(fillOpacity * ChartSeriesPaint.fillAlpha * Double(1 - max(0, top) / plane.size.height)).packed)
             loom_gradient_stop(1, ink.opaque(0).packed)
             loom_path_fill(ink.packed, false)
         }
-        trace(points, c)
-        loom_path_stroke(ink.packed, Float((plane.isPreview && !step ? 1 : 2) * c.t.magnitude), step ? 0 : 1, step ? 0 : 1)
+        trace(shape.path, c)
+        if case .line = shape.path {
+            let width = plane.isPreview ? ChartSeriesPaint.previewLineWidth(plane.type) : ChartSeriesPaint.lineWidth
+            loom_path_stroke(ink.faded(paint.opacity).packed, Float(Double(width) * c.t.magnitude), paint.isMitered ? 0 : 1, paint.isMitered ? 0 : 1)
+        } else {
+            loom_path_fill(ink.faded(paint.opacity).packed, false)
+        }
+        guard let highlight = shape.highlight else { return }
+        trace(highlight, c)
+        loom_path_fill(ink.packed, false)
     }
 
     func chart(_ e: Element, _ c: Canvas, _ bounds: CGRect) {
@@ -84,7 +81,8 @@ extension Painter {
         c.clipping(area.insetBy(dx: -16, dy: -1), Radii()) { c in
             var c = c
             c.t = Affine.translation(Double(area.minX), Double(area.minY)).then(c.t)
-            for shape in plot.shapes { self.paint(shape, plot.plane, c, hovered: target) }
+            let highlighting = target != nil && (plot.plane.type == .bars || plot.plane.type == .stackedBars)
+            for shape in plot.shapes(hovered: target) { self.paint(shape, plot.plane, c, highlighting: highlighting) }
             if plot.plane.type == .pie { self.pie(plot, state, c, hovered: target) }
         }
         if plot.plane.type != .pie { axes(plot, state, c) }
@@ -101,10 +99,10 @@ extension Painter {
     }
 
     private func pie(_ plot: ChartPlot, _ state: ChartState, _ c: Canvas, hovered: Int?) {
-        let radius = Double(min(plot.area.width, plot.area.height) / 2), shift = radius / 15, reach = radius - shift
+        let layout = ChartPieLayout(size: plot.area.size), reach = Double(layout.sliceRadius)
         for (i, slice) in plot.slices.enumerated() {
-            let middle = (slice.startAngle + slice.endAngle) / 2, pop = i == hovered && plot.slices.count > 1 ? shift : 0
-            let x = Double(plot.area.width) / 2 + cos(middle) * pop, y = Double(plot.area.height) / 2 + sin(middle) * pop
+            let sector = layout.sector(slice, sliceCount: plot.slices.count, pop: i == hovered ? 1 : 0)
+            let x = Double(sector.center.x), y = Double(sector.center.y)
             let count = max(1, Int(((slice.endAngle - slice.startAngle) / (.pi / 4)).rounded(.up))), turn = (slice.endAngle - slice.startAngle) / Double(count), k = 4 / 3 * tan(turn / 4) * reach
             loom_path_begin()
             c.move(x, y)
@@ -115,37 +113,37 @@ extension Painter {
             }
             loom_path_close()
             loom_path_fill(ink(state.data.series[slice.seriesIndex], slice.seriesIndex).faded(c.alpha).packed, false)
-            guard slice.fraction >= 0.015 else { continue }
-            let share = min(1, slice.fraction * 8), text = label(slice.percentText, max(1, (4 + (radius / 7 - 4) * share).rounded(.up)), "bold", Ink(1, 1, 1)), at = reach * (1 - share / 2)
-            put(text, c, x: CGFloat(x + cos(middle) * at) - text.size.width / 2, y: CGFloat(y + sin(middle) * at) - text.size.height / 2)
+            guard let place = sector.label else { continue }
+            let text = label(slice.percentText, Double(place.fontSize), "bold", Ink(1, 1, 1))
+            put(text, c, x: place.center.x - text.size.width / 2, y: place.center.y - text.size.height / 2)
         }
     }
 
     private func axes(_ plot: ChartPlot, _ state: ChartState, _ c: Canvas) {
-        let area = plot.area, plane = plot.plane, dual = state.options.dualAxis, currency = state.options.currency, series = state.data.series
-        let strong = plane.type == .bars || plane.type == .stackedBars || plane.type == .percent || (plane.type == .step && !dual)
-        let bar = pick(0x252529, 0.2, 0xbacce1, 0.45), right = plane.right ?? plane.left
-        let mirrored = dual && state.mask.first == false
-        for tick in mirrored ? plot.rightTicks : plot.leftTicks {
-            let y = area.minY + plane.y(tick.value, mirrored ? right : plane.left)
-            if y < area.maxY - 2, y >= area.minY - 0.5 { c.fill(CGRect(x: area.minX, y: y - 0.25, width: area.width, height: 0.5), strong ? bar : pick(0x182d3b, 0.1, 0x8596ab, 0.2)) }
-        }
-        c.fill(CGRect(x: area.minX, y: area.maxY - 0.25, width: area.width, height: 0.5), strong ? bar : axisInk)
+        let area = plot.area, plane = plot.plane, dual = state.options.dualAxis, series = state.data.series
+        let paint = ChartAxisPaint(type: plane.type, dualAxis: dual, seriesCount: series.count), colors = ChartColors(dark: palette.isDark)
+        let active = ChartAxisLayout.activeGridTicks(leftTicks: plot.leftTicks, leftRange: plane.left, rightTicks: plot.rightTicks, rightRange: plane.right,
+                                                     dualAxis: dual, leftVisible: state.mask.first ?? true)
+        let grid = ChartAxisLayout.gridFrames(ticks: active.ticks, range: active.range, plotRect: area, scale: max(1, scale))
+        for line in grid.lines { c.fill(line, Ink(colors[paint.grid])) }
+        c.fill(grid.baseline, Ink(colors[paint.baseline]))
         let gray = palette.ink(nil, "secondary")
-        func column(_ ticks: [ChartYTick], _ range: ClosedRange<Double>, _ ink: Ink, trailing: Bool) {
+        func column(_ ticks: [ChartYTick], _ range: ClosedRange<Double>, _ index: Int?, currency: String, trailing: Bool) {
+            let ink = index.map { self.ink(series[$0], $0) } ?? gray
             for tick in ticks {
-                let y = area.minY + plane.y(tick.value, range), text = label(tick.label, 11, "regular", ink)
-                guard y >= area.minY, y <= area.maxY else { continue }
-                let icon: CGFloat = trailing || currency.isEmpty ? 0 : 11
-                if icon > 0 { coin(currency, c, x: area.minX + 0.5, y: y - 19 + (text.size.height - 6) / 2, ink) }
-                put(text, c, x: trailing ? area.maxX - text.size.width : area.minX + icon, y: y - 18)
+                let text = label(tick.label, 11, "regular", ink), layout = ChartAxisLabelLayout(textSize: text.size, hasIcon: !currency.isEmpty)
+                guard let frame = ChartAxisLayout.yTickLabelFrame(value: tick.value, range: range, plotRect: area, labelSize: layout.size, rightAligned: trailing) else { continue }
+                if !currency.isEmpty { coin(currency, c, x: frame.minX + layout.iconOrigin.x, y: frame.minY + layout.iconOrigin.y, ink) }
+                put(text, c, x: frame.minX + layout.textX, y: frame.minY + 0.5)
             }
         }
-        column(plot.leftTicks, plane.left, dual ? series.first.map { ink($0, 0) } ?? gray : gray, trailing: false)
-        column(plot.rightTicks, right, dual && series.count > 1 ? ink(series[1], 1) : gray, trailing: true)
+        column(plot.leftTicks, plane.left, paint.leftSeries, currency: state.options.currency, trailing: false)
+        column(plot.rightTicks, plane.right ?? plane.left, paint.rightSeries, currency: "", trailing: true)
         for tick in plot.xTicks {
-            let text = label(tick.label, 11, "regular", gray)
-            put(text, c, x: area.minX + plane.x(tick.x) - text.size.width, y: area.maxY + 7)
+            let text = label(tick.label, 11, "regular", gray), layout = ChartAxisLabelLayout(textSize: text.size, hasIcon: false)
+            let frame = ChartAxisLayout.xTickLabelFrame(value: tick.x, plotXMin: plane.data.xMin - ChartPlane.leading(plane.data, plane.type), xMax: plane.data.xMax,
+                                                        visibleRange: plane.range, plotRect: area, labelSize: layout.size)
+            put(text, c, x: frame.minX + layout.textX, y: frame.minY + 0.5)
         }
     }
 
@@ -154,7 +152,7 @@ extension Painter {
         guard state.isZoomed else { return }
         let glass = state.options.style.isGlass, text = label("‹ " + state.options.strings.zoomOut, 12, "semibold", palette.ink(nil, glass ? "text" : "accent"))
         let button = CGRect(x: 12, y: 7, width: text.size.width + 20, height: 26)
-        if glass { c.fill(button, Radii(13), pick(0, 0.06, 0xffffff, 0.12), border: 1, borderInk: pick(0, 0.08, 0xffffff, 0.16)) }
+        if glass { c.fill(button, Radii(13), tint(\.zoomOutBackground), border: 1, borderInk: tint(\.zoomOutBorder)) }
         put(text, c, centered: button)
         state.zoomOut = button
     }
@@ -162,7 +160,7 @@ extension Painter {
     private func marks(_ plot: ChartPlot, _ state: ChartState, _ index: Int, at x: CGFloat, _ c: Canvas) {
         let area = plot.area, plane = plot.plane
         guard plane.type != .bars, plane.type != .stackedBars else { return }
-        c.fill(CGRect(x: x.rounded(.down), y: area.minY, width: 1, height: area.height), axisInk)
+        c.fill(CGRect(x: x.rounded(.down), y: area.minY, width: 1, height: area.height), tint(\.baseLine))
         guard plane.type == .line || plane.type == .area || plane.type == .step else { return }
         for (i, series) in state.data.series.enumerated() where state.mask[i] {
             let y = area.minY + plane.y(series.values[index], plane.axis(i))
@@ -170,100 +168,74 @@ extension Painter {
         }
     }
 
-    private struct Row {
-        var share = ""
-        let label: String
-        let value: String
-        let ink: Ink
-        var currency = ""
-    }
-
-    private func rows(_ plot: ChartPlot, _ state: ChartState, _ index: Int) -> [Row] {
-        let options = state.options, series = state.data.series, text = palette.ink(nil, "text")
-        if plot.plane.type == .pie {
-            let slice = plot.slices[index], one = series[slice.seriesIndex]
-            return [Row(label: one.name, value: ChartMath.formatDetailNumber(slice.sum), ink: ink(one, slice.seriesIndex))]
-        }
-        if !options.currency.isEmpty, let first = series.first {
-            let strings = options.strings, value = first.values[index]
-            let rows = [Row(label: options.currency == "TON" ? strings.revenueTon : strings.revenueXtr, value: ChartMath.formatCurrencyDetail(value, currency: options.currency), ink: ink(first, 0), currency: options.currency)]
-            return options.rate > 0 ? rows + [Row(label: strings.revenueUsd, value: ChartMath.formatUsd(value, currency: options.currency, rate: options.rate), ink: text)] : rows
-        }
-        let shown = series.indices.filter { state.mask[$0] }, sum = shown.reduce(0) { $0 + max(0, series[$1].values[index]) }
-        let rows = shown.map { i in
-            let value = series[i].values[index]
-            return Row(share: plot.plane.type == .percent && sum > 0 ? "\(Int((max(0, value) / sum * 100).rounded()))%" : "", label: series[i].name, value: ChartMath.formatDetailNumber(value), ink: ink(series[i], i))
-        }
-        return plot.plane.type == .stackedBars && shown.count > 1 ? rows + [Row(label: options.strings.total, value: ChartMath.formatDetailNumber(sum), ink: text)] : rows
-    }
-
     private func tooltip(_ plot: ChartPlot, _ state: ChartState, _ index: Int, at anchor: CGFloat, _ c: Canvas, _ bounds: CGRect) {
-        let options = state.options, glass = options.style.isGlass, kind = plot.plane.type, rows = rows(plot, state, index)
-        guard !rows.isEmpty else { return }
+        let options = state.options, glass = options.style.isGlass, kind = plot.plane.type, series = state.data.series
+        let content = kind == .pie
+            ? ChartTooltip(data: state.data, options: options, zoomed: state.isZoomed, pieSeries: plot.slices[index].seriesIndex, sum: plot.slices[index].sum)
+            : ChartTooltip(data: state.data, type: kind, options: options, visible: state.mask, zoomed: state.isZoomed, index: index)
+        guard let content else { return }
         let text = palette.ink(nil, "text"), gray = palette.ink(nil, "secondary"), soft = glass ? text.faded(0.75) : gray
-        var title = ""
-        if kind != .pie {
-            let x = state.data.x[index]
-            title = kind == .step && !options.dualAxis ? Int(exactly: x.rounded(.towardZero)).map { "\($0):00" } ?? "" : ChartMath.formatDetailDate(x, zoomed: state.isZoomed)
-        }
-        let opens = !state.isZoomed && (options.zoomable || (kind == .percent && options.zoomToPie))
-        func bold(_ text: String, _ ink: Ink) -> TextBlock { label(text, 12, "bold", ink, tabular: glass) }
-        let head = title.isEmpty ? nil : bold(title, glass ? text : gray), names = rows.map { label($0.label, 12, "regular", soft) }, values = rows.map { bold($0.value, $0.ink) }
-        let side: CGFloat = glass ? 16 : 12, top: CGFloat = glass ? 10 : 8, share: CGFloat = kind == .percent ? 45 : 0, line: CGFloat = 18
-        let valueColumn = zip(rows, values).map { $1.size.width + ($0.currency.isEmpty ? 0 : 11) }.max() ?? 0
-        let width = (2 * side + share + max(60, names.map(\.size.width).max() ?? 0, head?.size.width ?? 0) + valueColumn).rounded(.up)
-        let height = top * 2 + line * CGFloat(rows.count + (head != nil || opens ? 1 : 0))
-        let x = anchor < width + 8 ? min(anchor + 8, bounds.width - width) : anchor - width - 8
-        let box = CGRect(x: max(0, x).rounded(.down), y: plot.area.minY + 5, width: width, height: height)
-        let radius = glass ? 14.0 : 5
-        c.shadow(box, radius: radius, dx: 0, dy: 2, blur: 8, Ink(0, 0, 0, palette.isDark ? 0.35 : 0.14))
-        c.fill(box, Radii(radius), palette.ink(nil, "card").faded(palette.isDark ? 0.94 : 0.96), border: 1, borderInk: pick(0, 0.08, 0xffffff, 0.14))
-        var y = box.minY + top
-        func write(_ block: TextBlock, _ x: CGFloat) { put(block, c, x: x, y: y + 13 - CGFloat(block.baselines.first ?? 0)) }
-        if let head { write(head, box.minX + side) }
-        if opens { write(bold("›", gray), box.maxX - side - 4) }
-        if head != nil || opens { y += line }
-        for (i, row) in rows.enumerated() {
-            if !row.share.isEmpty {
-                let block = bold(row.share, soft)
-                write(block, box.minX + side + 31 - block.size.width)
+        let inks = content.rows.map { row in
+            switch row.tone {
+            case let .series(i): ink(series[i], i)
+            case .text: text
             }
-            write(names[i], box.minX + side + share)
-            let x = box.maxX - side - values[i].size.width
-            if !row.currency.isEmpty { coin(row.currency, c, x: x - 11, y: y + 4, row.ink) }
-            write(values[i], x)
-            y += line
+        }
+        func bold(_ text: String, _ ink: Ink) -> TextBlock { label(text, 12, "bold", ink, tabular: glass) }
+        let head = content.title.isEmpty ? nil : bold(content.title, glass ? text : gray)
+        let names = content.rows.map { label($0.label, 12, "regular", soft) }, values = zip(content.rows, inks).map { bold($0.value, $1) }
+        let layout = ChartTooltipLayout(content, glass: glass, titleWidth: head?.size.width ?? 0, labelWidths: names.map(\.size.width), valueWidths: values.map(\.size.width))
+        let x = ChartTooltipLayout.originX(anchor: anchor, width: layout.size.width, containerWidth: bounds.width)
+        let box = CGRect(origin: CGPoint(x: x.rounded(.down), y: plot.area.minY + 5), size: layout.size)
+        let radius = Double(layout.cornerRadius)
+        c.shadow(box, radius: radius, dx: 0, dy: 2, blur: 8, tint(\.tooltipShadow))
+        c.fill(box, Radii(radius), palette.ink(nil, "card").faded(ChartColors(dark: palette.isDark).tooltipOpacity), border: 1, borderInk: tint(\.tooltipBorder))
+        func write(_ block: TextBlock, _ x: CGFloat, _ y: CGFloat) {
+            put(block, c, x: box.minX + x, y: box.minY + y + ChartTooltipLayout.baseline - CGFloat(block.baselines.first ?? 0))
+        }
+        if let head { write(head, layout.titleX, layout.titleY) }
+        if content.showsArrow { write(bold("›", gray), layout.arrowX, layout.titleY) }
+        for (i, row) in content.rows.enumerated() {
+            let y = layout.rowY(i), x = layout.valueTrailing - values[i].size.width
+            if !row.share.isEmpty {
+                let share = bold(row.share, soft)
+                write(share, layout.shareTrailing - share.size.width, y)
+            }
+            write(names[i], layout.labelX, y)
+            if !row.currency.isEmpty { coin(row.currency, c, x: box.minX + x - ChartTooltipLayout.currencyAdvance, y: box.minY + y + 4, inks[i]) }
+            write(values[i], x, y)
         }
     }
 
     private func coin(_ currency: String, _ c: Canvas, x: CGFloat, y: CGFloat, _ ink: Ink) {
+        guard let icon = ChartCurrencyIcon(currency: currency) else { return }
         var c = c
         c.t = Affine.translation(Double(x), Double(y)).then(c.t)
-        if currency == "TON" {
-            loom_path_begin()
-            c.move(1, 0.8)
-            c.line(7, 0.8)
-            c.cubic(7.53, 0.8, 7.73, 1.13, 7.6, 1.8)
-            c.line(4.3, 7.4)
-            c.cubic(4.1, 7.73, 3.9, 7.73, 3.7, 7.4)
-            c.line(0.4, 1.8)
-            c.cubic(0.27, 1.13, 0.47, 0.8, 1, 0.8)
-            loom_path_close()
-            c.move(4, 1)
-            c.line(4, 7.3)
-            loom_path_stroke(ink.faded(c.alpha).packed, Float(1.1 * c.t.magnitude), 0, 1)
-        } else if currency == "XTR" {
-            trace((0..<10).map { i in
-                let radius = i % 2 == 0 ? 4 : 1.75, angle = (Double(i) / 5 - 0.5) * .pi
-                return CGPoint(x: 4.2 + cos(angle) * radius, y: 4.2 + sin(angle) * radius)
-            }, c)
-            loom_path_close()
-            loom_path_fill(Ink(rgb: 0xffaa00, c.alpha).packed, false)
+        loom_path_begin()
+        var last = CGPoint.zero
+        for step in icon.outlines.joined() {
+            switch step {
+            case let .move(point):
+                c.move(Double(point.x), Double(point.y))
+                last = point
+            case let .line(point):
+                c.line(Double(point.x), Double(point.y))
+                last = point
+            case let .curve(point, control):
+                c.cubic(Double(last.x + (control.x - last.x) * 2 / 3), Double(last.y + (control.y - last.y) * 2 / 3),
+                        Double(point.x + (control.x - point.x) * 2 / 3), Double(point.y + (control.y - point.y) * 2 / 3), Double(point.x), Double(point.y))
+                last = point
+            case .close: loom_path_close()
+            }
+        }
+        switch icon.paint {
+        case let .stroke(width): loom_path_stroke(ink.faded(c.alpha).packed, Float(Double(width) * c.t.magnitude), 0, 1)
+        case let .fill(tint): loom_path_fill(Ink(tint).faded(c.alpha).packed, false)
         }
     }
 
     private func skeleton(_ options: ChartOptions, _ c: Canvas, _ bounds: CGRect) {
-        let base = pick(0, 0.06, 0xffffff, 0.07), shine = pick(0, 0.12, 0xffffff, 0.16)
+        let base = tint(\.skeletonBase), shine = tint(\.skeletonShine)
         let phase = options.animated ? time.truncatingRemainder(dividingBy: 1.35) / 1.35 * 2 - 0.5 : 0.5
         func bone(_ rect: CGRect, _ radius: Double) {
             func ink(_ x: CGFloat) -> Ink { base.mixed(shine, max(0, 1 - abs(Double(x / bounds.width) - phase) * 2)) }
@@ -286,7 +258,7 @@ extension Painter {
 
     func chartPreview(_ e: Element, _ c: Canvas, _ bounds: CGRect) {
         let state = ChartState.of(e), data = state.zoom ?? state.data, glass = state.options.style.isGlass
-        let kind: ChartType = state.zoom != nil ? .stackedBars : state.type == .pie ? .percent : state.type
+        let kind: ChartType = state.zoom != nil || state.type == .bars ? .stackedBars : state.type == .pie ? .percent : state.type
         let area = ChartState.preview(bounds.size), radii = Radii(glass ? 9 : 6)
         guard bounds.width > 1, bounds.height > 1 else { return }
         let low = area.minX + CGFloat(state.range.lowerBound) * area.width, high = area.minX + CGFloat(state.range.upperBound) * area.width
@@ -301,7 +273,7 @@ extension Painter {
             c.fill(CGRect(x: area.minX, y: area.minY, width: low + 10 - area.minX, height: area.height), radii, shade)
             c.fill(CGRect(x: high - 10, y: area.minY, width: area.maxX - high + 10, height: area.height), radii, shade)
         }
-        c.fill(CGRect(x: low, y: area.minY, width: high - low, height: area.height), radii, nil, border: 1.5, borderInk: pick(0xcad4de, 1, 0x354659, 1))
+        c.fill(CGRect(x: low, y: area.minY, width: high - low, height: area.height), radii, nil, border: 1.5, borderInk: tint(\.previewFrame))
         let handle = glass ? CGSize(width: 8, height: max(0, area.height - 8)) : CGSize(width: 2, height: 16)
         for x in [low + 4, high - 4 - handle.width] {
             let rect = CGRect(origin: CGPoint(x: x, y: area.minY + ((area.height - handle.height) / 2).rounded(.down)), size: handle)
@@ -310,7 +282,7 @@ extension Painter {
                 continue
             }
             c.shadow(rect, radius: 4, dx: 0, dy: 0.5, blur: 1.5, Ink(0, 0, 0, palette.isDark ? 0.35 : 0.18))
-            c.fill(rect, Radii(4), pick(0xffffff, 0.94, 0, 0.34), border: 0.5, borderInk: pick(0, 0.1, 0xffffff, 0.2))
+            c.fill(rect, Radii(4), tint(\.previewHandle), border: 0.5, borderInk: pick(0, 0.1, 0xffffff, 0.2))
         }
     }
 
@@ -324,7 +296,8 @@ extension Painter {
                 let sheen = Gradient(stops: [(0, Ink(1, 1, 1, 0.24)), (0.6, Ink(1, 1, 1, 0)), (1, Ink(1, 1, 1, 0))], angle: 180)
                 c.fill(chip.insetBy(dx: 1, dy: 1), Radii(radius - 1), nil, gradient: sheen)
             }
-            put(type.line(on ? "✓ " + series.name : series.name, Typesetter.chip, on ? Ink(1, 1, 1) : ink), c, centered: chip)
+            let name = ChartLegendLayout.fittedTitle(series.name, width: bounds.width) { type.line($0, Typesetter.chip, Ink(0, 0, 0)).size.width }
+            put(type.line(on ? "✓ " + name : name, Typesetter.chip, on ? Ink(1, 1, 1) : ink), c, centered: chip)
         }
     }
 }

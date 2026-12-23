@@ -73,6 +73,10 @@ pub fn install(system: Rc<WindowTextSystem>) {
     STATE.with_borrow_mut(|s| s.system = Some(system));
 }
 
+pub fn system() -> Option<Rc<WindowTextSystem>> {
+    STATE.with_borrow(|s| s.system.clone())
+}
+
 pub fn block(id: u32) -> Option<Rc<Block>> {
     STATE.with_borrow(|s| s.blocks.get(&id).cloned())
 }
@@ -160,38 +164,28 @@ impl Shaper<'_> {
     }
 
     fn segment(&self, x: f32, text: &str, start: usize, styles: Vec<(usize, Style)>) -> Segment {
-        let clean = text.replace(['\n', '\r'], " ");
-        let mut at = 0;
-        let runs: Vec<_> = styles
-            .iter()
-            .map(|(end, style)| {
-                let len = end - at;
-                at = *end;
-                TextRun {
-                    len,
-                    font: style.font.clone(),
-                    color: style.color,
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                }
-            })
-            .collect();
-        let layout = self.system.layout_line(SharedString::from(clean), px(styles[0].1.size), &runs, None);
+        let clean = SharedString::from(text.replace(['\n', '\r'], " "));
+        let size = px(styles[0].1.size);
+        let mut layout = self.system.layout_line(clean.clone(), size, &runs(&styles, &[]), None);
+        let splits = changes_inside_glyphs(&layout, &styles);
+        if !splits.is_empty() {
+            layout = self.system.layout_line(clean, size, &runs(&styles, &splits), None);
+        }
         let glyphs: usize = layout.runs.iter().map(|r| r.glyphs.len()).sum();
         let width = f32::from(layout.width) + styles[0].1.kern * glyphs as f32;
         Segment { x, width, start, len: text.len(), layout: Some(layout), styles }
     }
 
-    fn style_at(&self, index: usize) -> Style {
+    fn ellipsis(&self, x: f32, index: usize) -> Segment {
         let i = self.spans.partition_point(|s| s.range.end <= index).min(self.spans.len() - 1);
         let mut nearest = self.spans[..=i].iter().rev().chain(&self.spans[i..]);
         let span = nearest.find(|s| s.style.attachment.is_none()).unwrap_or(&self.spans[i]);
-        Style { attachment: None, ..span.style.clone() }
+        self.ellipsis_for_span(x, index, span)
     }
 
-    fn ellipsis(&self, x: f32, index: usize) -> Segment {
-        let mut segment = self.segment(x, ELLIPSIS, index, vec![(ELLIPSIS.len(), self.style_at(index))]);
+    fn ellipsis_for_span(&self, x: f32, index: usize, span: &Span) -> Segment {
+        let style = Style { attachment: None, ..span.style.clone() };
+        let mut segment = self.segment(x, ELLIPSIS, index, vec![(ELLIPSIS.len(), style)]);
         segment.len = 0;
         segment
     }
@@ -206,31 +200,57 @@ impl Shaper<'_> {
         let measure = |r: Range<usize>| {
             if straight { whole.x(r.end) - whole.x(r.start) } else { self.shape(r).width }
         };
-        let room = (max - self.ellipsis(0., range.start).width).max(0.);
+        let dots_at = |cut: usize| cut.min(range.end.saturating_sub(1));
+        let room = |width: f32| {
+            let available = (max - width).max(0.);
+            if mode == 1 { available / 2. } else { available }
+        };
         let cuts: Vec<usize> = GraphemeClusterSegmenter::new()
             .segment_str(&self.text[range.clone()])
             .map(|i| i + range.start)
             .collect();
-        let advances = if straight { vec![] } else { whole.advances() };
-        let cut = |near: &dyn Fn(usize) -> bool, holds: &dyn Fn(usize) -> bool| {
-            if straight { cuts.partition_point(|&c| holds(c)) } else { settle(&cuts, near, holds) }
+        let advances = if straight && self.spans.len() == 1 { vec![] } else { whole.advances() };
+        let cut = |places: &[usize], near: &dyn Fn(usize) -> bool, holds: &dyn Fn(usize) -> bool| {
+            if straight { places.partition_point(|&c| holds(c)) } else { settle(places, near, holds) }
         };
-        let head = |room: f32| {
-            let count = cut(&|c| reach(&advances, c) <= room, &|c| c == range.start || measure(range.start..c) <= room);
-            cuts[count.saturating_sub(1)]
+        let head = |places: &[usize], width| {
+            cut(places, &|c| reach(&advances, c) <= width, &|c| c == range.start || measure(range.start..c) <= width)
         };
-        let tail = |room: f32| {
-            let near = reach(&advances, range.end) - room;
-            let count = cut(&|c| reach(&advances, c) < near, &|c| c < range.end && measure(c..range.end) > room);
-            cuts[count.min(cuts.len() - 1)]
-        };
-        let (left, right) = match mode {
-            1 => (head(room / 2.), tail(room / 2.)),
-            2 => (range.start, tail(room)),
-            _ => (head(room), range.end),
-        };
+        let mut left = range.start;
+        if mode != 2 {
+            let mut candidates = if self.spans.len() == 1 { &cuts[..] } else { &cuts[..head(&cuts, room(0.))] };
+            let first_text = self.spans.iter().position(|s| s.style.attachment.is_none());
+            for (i, span) in self.spans.iter().enumerate().rev() {
+                let Some(&last) = candidates.last() else { break };
+                if first_text.is_some() && span.style.attachment.is_some() {
+                    continue;
+                }
+                let from = if Some(i) == first_text { 0 } else { span.range.start };
+                if from > dots_at(last) {
+                    continue;
+                }
+                let start = candidates.partition_point(|&c| c < from);
+                let width = room(self.ellipsis_for_span(0., dots_at(last), span).width);
+                if start == 0 || reach(&advances, candidates[start]) <= width {
+                    let count = head(&candidates[start..], width);
+                    if count > 0 {
+                        left = candidates[start + count - 1];
+                        break;
+                    }
+                }
+                candidates = &candidates[..start];
+            }
+        }
         let mut line = self.shape(self.trimmed(range.start..left));
-        let dots = self.ellipsis(line.width, left.min(range.end.saturating_sub(1)));
+        let dots = self.ellipsis(line.width, dots_at(left));
+        let right = if matches!(mode, 1 | 2) {
+            let width = room(dots.width);
+            let near = reach(&advances, range.end) - width;
+            let count = cut(&cuts, &|c| reach(&advances, c) < near, &|c| c < range.end && measure(c..range.end) > width);
+            cuts[count.min(cuts.len() - 1)]
+        } else {
+            range.end
+        };
         line.width += dots.width;
         line.segments.push(dots);
         if right < range.end {
@@ -341,6 +361,37 @@ impl Shaper<'_> {
         }
         Block { lines, source: None, truncated, ascent, descent }
     }
+}
+
+fn runs(styles: &[(usize, Style)], splits: &[usize]) -> Vec<TextRun> {
+    let mut start = 0;
+    let mut color = Hsla::default();
+    styles
+        .iter()
+        .map(|(end, style)| {
+            if splits.binary_search(&start).is_ok() {
+                color.a = 1. - color.a;
+            }
+            TextRun {
+                len: end - std::mem::replace(&mut start, *end),
+                font: style.font.clone(),
+                color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            }
+        })
+        .collect()
+}
+
+fn changes_inside_glyphs(layout: &LineLayout, styles: &[(usize, Style)]) -> Vec<usize> {
+    let changes = &styles[..styles.len() - 1];
+    if changes.is_empty() {
+        return vec![];
+    }
+    let mut starts: Vec<_> = layout.runs.iter().flat_map(|r| r.glyphs.iter()).map(|g| g.index).collect();
+    starts.sort_unstable();
+    changes.iter().map(|(end, _)| *end).filter(|end| starts.binary_search(end).is_err()).collect()
 }
 
 fn settle(places: &[usize], near: impl Fn(usize) -> bool, holds: impl Fn(usize) -> bool) -> usize {
@@ -569,6 +620,45 @@ mod fitting_paragraph_tests {
     }
 
     #[test]
+    fn truncation_fits_the_ellipsis_at_the_cut() {
+        let system = gpui::TextSystem::new(Arc::new(gpui::NoopTextSystem));
+        install(Rc::new(WindowTextSystem::new(Arc::new(system))));
+        for (before, middle, after) in [(c"aa", c"BBBBB", c"cc"), (c"אב", c"גדהוז", c"חט")] {
+            for (mode, max, expected) in [(0, 20., 12.), (0, 38., 30.), (1, 30., 24.), (2, 30., 18.)] {
+                loom_text_begin();
+                for (text, size) in [(before, 10.), (middle, 30.), (after, 10.)] {
+                    loom_text_span(text.into(), c"test".into(), size, 400., 0, 0xff, 0, 0.);
+                }
+                let id = loom_text_end(max, 1, mode, 0.);
+                let result = block(id).unwrap();
+                loom_text_free(id);
+                let line = &result.lines[0];
+                assert!(result.truncated);
+                assert_eq!(line.width, expected, "mode {mode}, max {max}");
+                assert!(line.segments.iter().any(|s| s.len == 0 && s.layout.is_some()));
+            }
+        }
+    }
+
+    #[test]
+    fn a_smaller_ellipsis_can_fit_after_an_attachment() {
+        let system = gpui::TextSystem::new(Arc::new(gpui::NoopTextSystem));
+        install(Rc::new(WindowTextSystem::new(Arc::new(system))));
+        for before in [c"A", c"א"] {
+            loom_text_begin();
+            loom_text_span(before.into(), c"test".into(), 30., 400., 0, 0xff, 0, 0.);
+            loom_text_attachment(c"⭐".into(), 30., 1.);
+            loom_text_span(c"abc".into(), c"test".into(), 10., 400., 0, 0xff, 0, 0.);
+            let id = loom_text_end(25., 1, 0, 0.);
+            let result = block(id).unwrap();
+            loom_text_free(id);
+            let line = &result.lines[0];
+            assert_eq!(line.width, 25.);
+            assert_eq!(line.segments.last().unwrap().start, before.to_bytes().len() + "⭐".len());
+        }
+    }
+
+    #[test]
     fn an_ellipsis_cut_at_an_attachment_takes_the_ink_of_the_nearest_text() {
         let inks = (ellipsis_ink(c"aaaa", c"bbbb", 0), ellipsis_ink(c"", c"bbbbbbbb", 2));
         assert_eq!(inks, (rgba(0xff0000ff).into(), rgba(0x00ff00ff).into()));
@@ -789,6 +879,65 @@ mod tests {
         }
     }
 
+    fn colored(text: &str, changes: &[usize]) -> Vec<Span> {
+        let ends = changes.iter().copied().chain([text.len()]);
+        let starts = [0].into_iter().chain(changes.iter().copied());
+        let color = |i: usize| if i % 2 == 0 { rgba(0x000000ff) } else { rgba(0x3390ecff) };
+        starts.zip(ends).enumerate().map(|(i, (start, end))| Span { range: start..end, style: Style { color: color(i).into(), ..style(400., 0.) } }).collect()
+    }
+
+    #[test]
+    fn a_text_keeps_its_layout_when_a_highlight_moves() {
+        let system = system();
+        for text in ["Mara met Ty and the office staff at the station", "Привет, встреча на станции", "مرحبا بالعالم"] {
+            let segment = |changes: &[usize]| {
+                let spans = colored(text, changes);
+                Shaper { system: &system, text, spans: &spans }.shape(0..text.len()).segments.remove(0)
+            };
+            let plain = segment(&[]);
+            let layout = plain.layout.clone().unwrap();
+            let places: Vec<_> = text.char_indices().map(|(i, _)| i).filter(|i| *i > 0 && layout.runs.iter().any(|r| r.glyphs.iter().any(|g| g.index == *i))).collect();
+            assert!(places.len() > 8, "{text}");
+            for pair in places.windows(3).map(|p| [p[0], p[2]]) {
+                let highlighted = segment(&pair);
+                assert!(Arc::ptr_eq(&layout, highlighted.layout.as_ref().unwrap()), "{text} {pair:?}");
+                assert_eq!(highlighted.width, plain.width);
+                for glyph in layout.runs.iter().flat_map(|r| r.glyphs.iter()) {
+                    let accent = highlighted.style(glyph.index).color == rgba(0x3390ecff).into();
+                    assert_eq!(accent, (pair[0]..pair[1]).contains(&glyph.index), "{text} {pair:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_color_change_inside_a_glyph_splits_the_text() {
+        let system = system();
+        let text = "Ty met 👩\u{200d}👩\u{200d}👧 there";
+        let inside = text.find('\u{200d}').unwrap() + 3;
+        let spans = colored(text, &[1, inside]);
+        let shaper = Shaper { system: &system, text, spans: &spans };
+        let styles: Vec<_> = spans.iter().map(|s| (s.range.end, s.style.clone())).collect();
+        let whole = system.layout_line(SharedString::from(text), px(13.), &runs(&styles, &[]), None);
+        assert_eq!(changes_inside_glyphs(&whole, &styles), [inside]);
+        let split = system.layout_line(SharedString::from(text), px(13.), &runs(&styles, &[inside]), None);
+        assert!(Arc::ptr_eq(&split, shaper.shape(0..text.len()).segments[0].layout.as_ref().unwrap()));
+        assert_eq!(split.x_for_index(1), whole.x_for_index(1));
+        assert_eq!(split.x_for_index(2), whole.x_for_index(2));
+    }
+
+    #[test]
+    fn thousands_of_colors_in_one_line_are_placed_quickly() {
+        let system = system();
+        let text = "ab ".repeat(20_000);
+        let changes: Vec<_> = (1..text.len()).filter(|i| i % 3 == 1).collect();
+        let styles: Vec<_> = colored(&text, &changes).into_iter().map(|s| (s.range.end, s.style)).collect();
+        let layout = system.layout_line(SharedString::from(text.clone()), px(13.), &runs(&styles, &[]), None);
+        let begun = std::time::Instant::now();
+        assert!(changes_inside_glyphs(&layout, &styles).is_empty());
+        assert!(begun.elapsed() < std::time::Duration::from_secs(1));
+    }
+
     #[test]
     fn mixed_direction_lines_break_at_the_last_word_that_fits() {
         let system = system();
@@ -812,6 +961,15 @@ mod tests {
     }
 
     #[test]
+    fn truncating_an_empty_suffix_uses_the_final_style() {
+        let system = system();
+        let spans = [Span { range: 0..1, style: style(400., 0.) }];
+        let shaper = Shaper { system: &system, text: "a", spans: &spans };
+        let line = shaper.truncate(1..1, 100., 1);
+        assert_eq!(line.width, shaper.ellipsis(0., 0).width);
+    }
+
+    #[test]
     fn mixed_direction_lines_are_cut_at_the_last_grapheme_that_fits() {
         let system = system();
         let texts = ["שלום, one ירושלים (12:45) מרחבא 👩‍👩‍👧 streaming", "one مرحبا بالعالم a-b שָׁלוֹם 24 لا إله layout", "  مرحبا  "];
@@ -826,16 +984,21 @@ mod tests {
                 if !block.truncated {
                     continue;
                 }
-                let room = (max - shaper.ellipsis(0., 0).width).max(0.);
-                let room = if mode == 1 { room / 2. } else { room };
                 let segments = &block.lines[0].segments;
                 let dots = segments.iter().position(|s| s.len == 0).unwrap();
+                assert_eq!(segments[dots].width, shaper.ellipsis(0., segments[dots].start).width);
+                let available = |dots: f32| {
+                    let room = (max - dots).max(0.);
+                    if mode == 1 { room / 2. } else { room }
+                };
+                let room = available(segments[dots].width);
                 let left: usize = segments[..dots].iter().map(|s| s.len).sum();
                 if mode != 2 {
                     let at = cuts.iter().rposition(|&c| shaper.trimmed(0..c).len() == left).unwrap();
                     let first = cuts.iter().position(|&c| shaper.trimmed(0..c).len() == left).unwrap();
                     assert!(cuts[first] == 0 || width(0..cuts[first]) <= room, "head {max} {mode} {text}");
-                    assert!(width(0..cuts[at + 1]) > room, "head {max} {mode} {text}");
+                    let next = cuts[at + 1];
+                    assert!(width(0..next) > available(shaper.ellipsis(0., next).width), "head {max} {mode} {text}");
                 }
                 if mode != 0 {
                     let right = segments.get(dots + 1).map_or(text.len(), |s| s.start);

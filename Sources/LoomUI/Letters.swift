@@ -1,5 +1,4 @@
 import AppKit
-import CoreText
 import LoomCore
 
 public final class LoomLetters {
@@ -25,6 +24,10 @@ public final class LoomLetters {
 
     public func setTransform(_ i: Int, _ t: CATransform3D) {
         layers[i].transform = t
+    }
+
+    public func setTransform(_ i: Int, _ t: LoomTransform3D) {
+        setTransform(i, CATransform3D(t))
     }
 
     public func end() {

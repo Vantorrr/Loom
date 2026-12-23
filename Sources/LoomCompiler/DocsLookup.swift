@@ -56,7 +56,7 @@ extension LoomDocs {
     }
 
     package static func lookup(_ query: String, limit: Int = 4000, generatedTopic: (String) -> String?) -> String? {
-        let words = query.split(whereSeparator: \.isWhitespace).map(String.init)
+        let words = queryWords(query)
         guard let first = words.first else { return nil }
         if words.count == 1, let text = page(first) ?? hostPage(first) { return text }
         if first == "search", words.count > 1 {
@@ -208,8 +208,12 @@ extension LoomDocs {
         return pages.map { ($0, page($0) ?? "") } + [("libraries", text("libraries") ?? "")] + host
     }
 
+    private static func queryWords(_ text: String) -> [String] {
+        text.split { $0.isWhitespace && $0 != "\r" }.map(String.init)
+    }
+
     static func terms(_ text: String) -> [String] {
-        text.lowercased().split(whereSeparator: \.isWhitespace).map(String.init)
+        queryWords(text.lowercased())
     }
 
     public static func search(_ text: String, limit: Int = 4000, maxHits: Int = 40) -> String? {
@@ -304,10 +308,10 @@ extension LoomDocs {
 }
 
 enum DocsStdlib {
-    static func lines(_ name: String) -> [String] {
-        guard let text = LoomDocs.page("stdlib") else { return [] }
+    static func lines(_ name: String, in page: String? = LoomDocs.page("stdlib")) -> [String] {
+        guard let text = page else { return [] }
         let pattern = "`\(name)("
         let alt = "`\(name)`"
-        return text.components(separatedBy: "\n").filter { $0.contains(pattern) || $0.contains(alt) }.map { "stdlib topic: " + $0.trimmingCharacters(in: .whitespaces) }
+        return LoomDocText.markdownLines(text).filter { $0.contains(pattern) || $0.contains(alt) }.map { "stdlib topic: " + $0.trimmingCharacters(in: .whitespaces) }
     }
 }

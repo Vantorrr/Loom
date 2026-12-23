@@ -78,8 +78,12 @@ extension Element {
 
     public func gridCellRect(_ i: Int) -> CGRect? {
         guard let g = gridGeometry, i >= 0, i < rowOffsets.count, rowHeights.count == rowOffsets.count else { return nil }
+        guard let col = gridColumn(i) else {
+            let headerEstimate = estimatedHeaderHeight > 0 ? estimatedHeaderHeight : rowHeightEstimate
+            let h = LayoutEngine.measured(rowHeights[i]) ? rowHeights[i] : headerEstimate
+            return CGRect(x: 0, y: rowOffsets[i], width: g.width, height: h)
+        }
         let h = LayoutEngine.measured(rowHeights[i]) ? rowHeights[i] : rowHeightEstimate
-        guard let col = gridColumn(i) else { return CGRect(x: 0, y: rowOffsets[i], width: g.width, height: h) }
         return CGRect(x: g.x(column: col), y: rowOffsets[i], width: g.cellWidth, height: h)
     }
 
@@ -106,17 +110,22 @@ extension Element {
 struct GridAnchor {
     let scrollID: ObjectIdentifier
     let offset: CGFloat
-    var candidates: [(row: Element?, index: Int, y: CGFloat)] = []
+    var candidates: [(row: Element?, key: Value?, index: Int, y: CGFloat)] = []
 }
 
 extension Element {
     func captureGridAnchor(editing: Bool) {
         let s = lazyState
-        guard s.gridAnchor == nil, offsetsValid, s.rowsPlaced, rowCount > 0,
+        guard offsetsValid, s.rowsPlaced, rowCount > 0,
               s.rowOffsets.count == rowCount, s.rowHeights.count == rowCount,
               let grid = layoutParent, let (scroll, y, _) = LayoutEngine.contentTop(grid),
               !scroll.sticksToBottom else { return }
         let offset = scroll.scrollOffset.y
+        if let anchor = s.gridAnchor {
+            guard anchor.offset != offset, s.reflowFrom == Int.max, s.placeFrom == Int.max,
+                  !children.contains(where: { $0.subtreeNeedsLayout }) else { return }
+            s.gridAnchor = nil
+        }
         let top = offset - y - grid.storedStyle.padding.top
         guard offset > 0.5, offset <= scroll.maxScrollOffset, top >= 0, top < totalHeight else { return }
         var anchor = GridAnchor(scrollID: ObjectIdentifier(scroll), offset: offset)
@@ -129,7 +138,7 @@ extension Element {
             if height > 0.5, s.rowOffsets[i] + height > top + 0.5, !gridSectionStart(i).header {
                 let row = s.lazyRows?[i]
                 if row != nil || !editing {
-                    anchor.candidates.append((row, i, s.rowOffsets[i] - top))
+                    anchor.candidates.append((row, row?.key, i, s.rowOffsets[i] - top))
                     if !editing { break }
                 }
             }
@@ -151,7 +160,7 @@ extension Element {
         var screenY = first.y
         for candidate in anchor.candidates {
             let i = candidate.row?.locals.last?.asInt ?? candidate.index
-            guard s.rowOffsets.indices.contains(i), candidate.row == nil || s.lazyRows?[i] === candidate.row else { continue }
+            guard s.rowOffsets.indices.contains(i), candidate.row == nil || (s.lazyRows?[i] === candidate.row && candidate.row?.key == candidate.key) else { continue }
             index = i
             screenY = candidate.y
             break
@@ -179,12 +188,16 @@ extension LayoutEngine {
             return
         }
         let estimate = g.cellHeight > 0 ? g.cellHeight : c.rowHeightEstimate
+        let headerEstimate = s.estimatedHeaderHeight > 0 ? s.estimatedHeaderHeight : estimate
         let rowStart = from <= 0 ? 0 : c.gridRowStart(min(from, n - 1))
         var y: CGFloat = 0
         if rowStart > 0 {
             let prevStart = c.gridRowStart(rowStart - 1)
+            let prevHeader = prevStart == rowStart - 1 && c.gridSectionStart(prevStart).header
             var h: CGFloat = 0
-            for k in prevStart..<rowStart { h = max(h, gridHeight(c, k, estimate: estimate)) }
+            for k in prevStart..<rowStart {
+                h = max(h, gridHeight(c, k, estimate: prevHeader ? headerEstimate : estimate))
+            }
             y = s.rowOffsets[prevStart] + h + g.rowSpacing
         }
         let sections = s.sectionRows ?? []
@@ -224,7 +237,7 @@ extension LayoutEngine {
                 if i < n {
                     os[i] = y
                     let h = hs[i]
-                    y += (LayoutEngine.measured(h) ? h : estimate) + g.rowSpacing
+                    y += (LayoutEngine.measured(h) ? h : headerEstimate) + g.rowSpacing
                     i += 1
                 }
             }
@@ -275,13 +288,17 @@ extension LayoutEngine {
         let measureBand = (c.offsetsValid && s.rowOffsets.count == count && (prev?.columns ?? g.columns) == g.columns) ? band : nil
         var changedFrom = Int.max
         let estimate0 = c.estimatedRowHeight
+        let headerEstimate0 = c.estimatedHeaderHeight
         let estimate = uniform ? g.cellHeight : (estimate0 > 0 ? estimate0 : 44)
+        let headerEstimate = headerEstimate0 > 0 ? headerEstimate0 : estimate
         let unsettled = measureAll ? c.children : c.children.filter { $0.subtreeNeedsLayout }
         for row in unsettled {
             guard let i = row.locals.last?.asInt, i >= 0, i < count else { continue }
+            let header = hasSections && c.gridSectionStart(i).header
+            let rowEstimate = header ? headerEstimate : estimate
             if let b = measureBand, row !== s.pinnedRow {
                 let y0 = s.rowOffsets[i]
-                let h0 = gridHeight(c, i, estimate: estimate)
+                let h0 = gridHeight(c, i, estimate: rowEstimate)
                 if y0 + h0 < b.lo || y0 > b.hi {
                     if place {
                         row.needsLayout = true
@@ -292,26 +309,29 @@ extension LayoutEngine {
                 }
             }
             if place && !refillAll && !row.subtreeNeedsLayout && LayoutEngine.measured(s.rowHeights[i]) { continue }
-            let header = hasSections && c.gridSectionStart(i).header
             var h: CGFloat = 0
             if uniform && !header {
                 h = g.cellHeight
             } else {
                 for rc in row.layoutChildren { h += size(rc, header ? headerProposal : cellProposal).height }
             }
-            if c.estimatedRowHeight == 0 && h > 0 && !header { c.estimatedRowHeight = h }
+            if header {
+                if c.estimatedHeaderHeight == 0 && h > 0 { c.estimatedHeaderHeight = h }
+            } else if c.estimatedRowHeight == 0 && h > 0 {
+                c.estimatedRowHeight = h
+            }
             let old = s.rowHeights[i]
             let measured = LayoutEngine.measured(old)
             if !measured || old != h {
                 if measured { rowsResized = true }
                 s.setRowHeight(i, LayoutEngine.stored(h))
-                if measured || h != estimate { changedFrom = min(changedFrom, i) }
+                if measured || h != rowEstimate { changedFrom = min(changedFrom, i) }
             }
         }
         if uniform, let prev, prev.cellHeight != g.cellHeight {
             resizeGridCells(s, height: g.cellHeight)
         }
-        if estimate0 == 0 && c.estimatedRowHeight != 0 { changedFrom = 0 }
+        if (estimate0 == 0 && c.estimatedRowHeight != 0) || (headerEstimate0 == 0 && c.estimatedHeaderHeight != 0) { changedFrom = 0 }
         let forced = c.reflowFrom
         if forced != Int.max {
             changedFrom = min(changedFrom, forced)
@@ -346,12 +366,14 @@ extension LayoutEngine {
             let offsets = s.rowOffsets
             let start = full ? 0 : s.placeFrom
             let placeEstimate = uniform ? g.cellHeight : (c.estimatedRowHeight > 0 ? c.estimatedRowHeight : 44)
+            let placeHeaderEstimate = c.estimatedHeaderHeight > 0 ? c.estimatedHeaderHeight : placeEstimate
             for row in full || start != Int.max ? c.children : unsettled {
                 guard let i = row.locals.last?.asInt, i >= 0, i < count else { continue }
                 guard full || i >= start || row.subtreeNeedsLayout else { continue }
+                let col = hasSections ? c.gridColumn(i) : i % g.columns
                 if let b = band, row !== s.pinnedRow {
                     let y0 = offsets[i]
-                    let h0 = gridHeight(c, i, estimate: placeEstimate)
+                    let h0 = gridHeight(c, i, estimate: col == nil ? placeHeaderEstimate : placeEstimate)
                     if y0 + h0 < b.lo || y0 > b.hi {
                         row.needsLayout = true
                         row.subtreeNeedsLayout = true
@@ -359,7 +381,6 @@ extension LayoutEngine {
                         continue
                     }
                 }
-                let col = hasSections ? c.gridColumn(i) : i % g.columns
                 let x = origin.x + (col.map { g.x(column: $0) } ?? 0)
                 let w = col == nil ? g.width : g.cellWidth
                 var y = origin.y + offsets[i]
