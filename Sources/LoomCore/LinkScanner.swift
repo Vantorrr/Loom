@@ -46,7 +46,9 @@ enum LoomLinkScanner {
                     continue
                 }
             } else if atom.upperBound < word.upperBound, units[atom.upperBound] == 58,
-                      atom.count >= 6, text(units, (atom.upperBound - 6) ..< atom.upperBound) == "mailto" {
+                      atom.count >= 6,
+                      atom.upperBound - 6 == atom.lowerBound || !isASCIIAlphanumeric(units[atom.upperBound - 7]),
+                      text(units, (atom.upperBound - 6) ..< atom.upperBound) == "mailto" {
                 link = mailtoLink(units, at: atom.upperBound, before: word.upperBound)
                 if link == nil {
                     cursor = atom.upperBound + 1
@@ -142,6 +144,13 @@ enum LoomLinkScanner {
         let labels = units[domain].split(separator: 46).map { String(decoding: $0, as: UTF16.self) }
         let zone = labels[labels.count - 1]
         return zones.contains(zone) || zonesInAnyCase.contains(zone.lowercased()) || (labels.count > 2 && labels[0].lowercased() == "www")
+    }
+
+    static func hasCompleteLinkTail(_ units: [UInt16], in range: Range<Int>) -> Bool {
+        guard !units[range].contains(where: isBreak) else { return false }
+        var limit = range.upperBound
+        while limit < units.count, openingBracket(for: units[limit]) != nil { limit += 1 }
+        return tailEnd(units, from: range.lowerBound, before: limit) == range.upperBound
     }
 
     private static func tailEnd(_ units: [UInt16], from start: Int, before limit: Int) -> Int {
