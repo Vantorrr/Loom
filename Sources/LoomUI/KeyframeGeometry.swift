@@ -1,5 +1,6 @@
-import AppKit
+import Foundation
 import LoomCore
+import LoomGeometry
 
 enum LoomKeyframeGeometry {
     static let matrixKey = "loom.kf.matrix"
@@ -16,14 +17,31 @@ enum LoomKeyframeGeometry {
         return k.values[track]?.count == frames.count
     }
 
-    static func matrices(_ k: LoomKeyframes, model: CATransform3D) -> [CATransform3D]? {
+    static func matrix(_ v: Value) -> LoomTransform3D? {
+        let list: [Value]
+        switch v {
+        case let .list(l): list = l
+        case let .record(r):
+            guard case let .list(l)? = r["matrix"] ?? r["value"] else { return nil }
+            list = l
+        default: return nil
+        }
+        let n = list.map { CGFloat($0.asDouble ?? 0) }
+        if n.count == 6 {
+            return LoomTransform3D(affine: LoomTransform(a: n[0], b: n[1], c: n[2], d: n[3], tx: n[4], ty: n[5]))
+        }
+        guard n.count == 16 else { return nil }
+        return LoomTransform3D(m11: n[0], m12: n[1], m13: n[2], m14: n[3], m21: n[4], m22: n[5], m23: n[6], m24: n[7], m31: n[8], m32: n[9], m33: n[10], m34: n[11], m41: n[12], m42: n[13], m43: n[14], m44: n[15])
+    }
+
+    static func matrices(_ k: LoomKeyframes, model: LoomTransform3D) -> [LoomTransform3D]? {
         guard let frames = k.lists["matrix"], frames.count >= 2 else { return nil }
         let xs = foldsOffset(k, "x") ? k.values["x"] : nil
         let ys = foldsOffset(k, "y") ? k.values["y"] : nil
         return frames.enumerated().map { index, frame in
-            var t = CATransform3DConcat(LoomSurfaceValues.matrix(frame) ?? CATransform3DIdentity, model)
+            var t = (matrix(frame) ?? .identity).concatenating(model)
             let dx = CGFloat(xs?[index] ?? 0), dy = CGFloat(ys?[index] ?? 0)
-            if dx != 0 || dy != 0 { t = CATransform3DConcat(t, CATransform3DMakeTranslation(dx, dy, 0)) }
+            if dx != 0 || dy != 0 { t = t.concatenating(LoomTransform3D.identity.translatedBy(x: dx, y: dy, z: 0)) }
             return t
         }
     }
@@ -37,27 +55,23 @@ enum LoomKeyframeGeometry {
         }
     }
 
-    static func maskPaths(_ k: LoomKeyframes, layer l: CALayer) -> [CGPath]? {
+    static func maskPolygons(_ k: LoomKeyframes, bounds: CGRect, anchorPoint: CGPoint, transform: LoomTransform3D) -> [[CGPoint]]? {
         guard let rects = rects(k) else { return nil }
-        let poses = matrices(k, model: l.transform).flatMap { $0.count == rects.count ? $0 : nil }
-        let bounds = l.bounds
-        let anchor = CGPoint(x: bounds.minX + l.anchorPoint.x * bounds.width, y: bounds.minY + l.anchorPoint.y * bounds.height)
+        let poses = matrices(k, model: transform).flatMap { $0.count == rects.count ? $0 : nil }
+        let anchor = CGPoint(x: bounds.minX + anchorPoint.x * bounds.width, y: bounds.minY + anchorPoint.y * bounds.height)
         return rects.enumerated().map { index, rect in
-            path(polygon(rect, bounds: bounds, anchor: anchor, transform: poses?[index] ?? l.transform), origin: bounds.origin)
+            padded(polygon(rect, bounds: bounds, anchor: anchor, transform: poses?[index] ?? transform), origin: bounds.origin)
         }
     }
 
-    static func path(_ points: [CGPoint], origin: CGPoint) -> CGPath {
-        let path = CGMutablePath()
+    static func padded(_ points: [CGPoint], origin: CGPoint) -> [CGPoint] {
         var padded = points.map { CGPoint(x: $0.x - origin.x, y: $0.y - origin.y) }
         if padded.isEmpty { padded = [.zero] }
         while padded.count < vertices { padded.append(padded[padded.count - 1]) }
-        path.addLines(between: Array(padded.prefix(vertices)))
-        path.closeSubpath()
-        return path
+        return Array(padded.prefix(vertices))
     }
 
-    static func polygon(_ rect: CGRect, bounds: CGRect, anchor a: CGPoint, transform t: CATransform3D) -> [CGPoint] {
+    static func polygon(_ rect: CGRect, bounds: CGRect, anchor a: CGPoint, transform t: LoomTransform3D) -> [CGPoint] {
         let shift = CGPoint(x: a.x - bounds.minX, y: a.y - bounds.minY)
         func forward(_ q: CGPoint) -> CGPoint? {
             let x = q.x - a.x, y = q.y - a.y
@@ -121,53 +135,10 @@ enum LoomKeyframeGeometry {
         return CGPoint(x: a.x + (b.x - a.x) * f, y: a.y + (b.y - a.y) * f)
     }
 
-    static func mask(of layer: CALayer?) -> CAShapeLayer? {
-        var link = layer?.mask
-        while let current = link {
-            if current.name == maskName { return current as? CAShapeLayer }
-            link = current.mask
-        }
-        return nil
-    }
-
-    static func attach(_ mask: CAShapeLayer, to layer: CALayer) {
-        guard Self.mask(of: layer) !== mask else { return }
-        var host = layer
-        while let next = host.mask { host = next }
-        host.mask = mask
-    }
-
-    @discardableResult
-    static func detachMask(from layer: CALayer?) -> CAShapeLayer? {
-        var host = layer
-        while let current = host, let next = current.mask {
-            if next.name == maskName {
-                current.mask = next.mask
-                next.mask = nil
-                return next as? CAShapeLayer
-            }
-            host = next
-        }
-        return nil
-    }
-
-    static func install(_ paths: [CGPath], on l: CALayer, animation: CAAnimation) {
-        let mask = mask(of: l) ?? CAShapeLayer()
-        mask.name = maskName
-        mask.fillColor = CGColor(gray: 0, alpha: 1)
-        mask.frame = l.bounds
-        mask.path = paths.last
-        serial += 1
-        mask.setValue(serial, forKey: serialKey)
-        mask.setValue(CACurrentMediaTime(), forKey: startKey)
-        attach(mask, to: l)
-        mask.add(animation, forKey: maskKey)
-    }
-
-    static func conjugated(_ m: CATransform3D, _ g: LoomNativeFollow.Geometry) -> CATransform3D {
-        let sx = g.sx == 0 ? 1 : g.sx, sy = g.sy == 0 ? 1 : g.sy
-        let space = CATransform3DConcat(CATransform3DConcat(CATransform3DMakeScale(1 / sx, 1 / sy, 1), m), CATransform3DMakeScale(sx, sy, 1))
-        var t = CATransform3DConcat(CATransform3DConcat(CATransform3DMakeTranslation(-g.pivot.x, -g.pivot.y, 0), space), CATransform3DMakeTranslation(g.pivot.x, g.pivot.y, 0))
+    static func conjugated(_ m: LoomTransform3D, sx: CGFloat, sy: CGFloat, pivot: CGPoint) -> LoomTransform3D {
+        let sx = sx == 0 ? 1 : sx, sy = sy == 0 ? 1 : sy
+        let space = LoomTransform3D.identity.scaledBy(x: 1 / sx, y: 1 / sy, z: 1).concatenating(m).concatenating(LoomTransform3D.identity.scaledBy(x: sx, y: sy, z: 1))
+        var t = LoomTransform3D.identity.translatedBy(x: -pivot.x, y: -pivot.y, z: 0).concatenating(space).concatenating(LoomTransform3D.identity.translatedBy(x: pivot.x, y: pivot.y, z: 0))
         t.m13 = 0
         t.m23 = 0
         t.m33 = 1
@@ -175,47 +146,13 @@ enum LoomKeyframeGeometry {
         return t
     }
 
-    static func mirror(_ keyframes: CAKeyframeAnimation, source: CALayer, geometry g: LoomNativeFollow.Geometry) -> [(String, CAAnimation)] {
-        guard let raw = keyframes.values else { return [] }
-        let values = raw.compactMap { ($0 as? NSValue)?.caTransform3DValue }
-        guard values.count == raw.count, !values.isEmpty else { return [] }
-        let inverse = CATransform3DInvert(source.transform)
-        keyframes.values = values.map { NSValue(caTransform3D: conjugated(CATransform3DConcat(inverse, $0), g)) }
-        keyframes.isAdditive = true
-        return [("", keyframes)]
+    static func mirrored(_ values: [LoomTransform3D], source: LoomTransform3D, sx: CGFloat, sy: CGFloat, pivot: CGPoint) -> [LoomTransform3D] {
+        let inverse = source.checkedInverse() ?? source
+        return values.map { conjugated(inverse.concatenating($0), sx: sx, sy: sy, pivot: pivot) }
     }
-}
 
-extension LoomView {
-    func syncKeyframeMask(_ view: NSView, _ e: Element, detached: CAShapeLayer?) {
-        guard let source = e.renderObject as? LoomLayer, let sourceMask = LoomKeyframeGeometry.mask(of: source),
-              source.keyframes?.lists["maskRect"] != nil, let layer = view.layer else { return }
-        let serial = sourceMask.value(forKey: LoomKeyframeGeometry.serialKey) as? Int
-        if let detached, detached.value(forKey: LoomKeyframeGeometry.serialKey) as? Int == serial, detached.bounds.size == layer.bounds.size {
-            LoomKeyframeGeometry.attach(detached, to: layer)
-            return
-        }
-        let mask = detached ?? CAShapeLayer()
-        mask.removeAllAnimations()
-        mask.name = LoomKeyframeGeometry.maskName
-        mask.fillColor = CGColor(gray: 0, alpha: 1)
-        mask.frame = layer.bounds
-        mask.setValue(serial, forKey: LoomKeyframeGeometry.serialKey)
-        var flip = CGAffineTransform.identity
-        if view.isFlipped != isFlipped { flip = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: layer.bounds.height) }
-        func placed(_ path: CGPath?) -> CGPath? { path.flatMap { $0.copy(using: &flip) } }
-        mask.path = placed(sourceMask.path)
-        if let animation = sourceMask.animation(forKey: LoomKeyframeGeometry.maskKey)?.copy() as? CAKeyframeAnimation {
-            animation.values = animation.values?.compactMap { value in CFGetTypeID(value as CFTypeRef) == CGPath.typeID ? placed(value as! CGPath) : nil }
-            animation.delegate = nil
-            if animation.beginTime != 0 {
-                animation.beginTime = mask.convertTime(sourceMask.convertTime(animation.beginTime, to: nil), from: nil)
-            } else if let start = sourceMask.value(forKey: LoomKeyframeGeometry.startKey) as? CFTimeInterval {
-                animation.beginTime = mask.convertTime(start, from: nil)
-                animation.fillMode = .backwards
-            }
-            mask.add(animation, forKey: LoomKeyframeGeometry.maskKey)
-        }
-        LoomKeyframeGeometry.attach(mask, to: layer)
+    static func nextSerial() -> Int {
+        serial += 1
+        return serial
     }
 }

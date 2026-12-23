@@ -98,7 +98,7 @@ let package = Package(
         .testTarget(name: "Loom3DPhysicsTests", dependencies: ["Loom3DPhysics", "LoomSIMD"]),
         .testTarget(name: "LoomAssetTests", dependencies: ["LoomAssetCore", "LoomAssetServer", "LoomAssetClient", "LoomAssetWire", "LoomPayloadTransport", "LoomCMSVerifierServer"]),
         .testTarget(name: "LoomGameTests", dependencies: ["LoomGame", "LoomBenchSupport", "LoomTiledImport"]),
-        .testTarget(name: "LoomTests", dependencies: ["LoomCoreAnimation", "LoomCore", "LoomCompiler", "LoomGeometry", "LoomTools", "LoomModelPayload", "LoomPortableSIMD", "LoomSIMD"]),
+        .testTarget(name: "LoomTests", dependencies: ["LoomCoreAnimation", "LoomCore", "LoomCompiler", "LoomGeometry", "LoomTools", "LoomUI", "LoomModelPayload", "LoomPortableSIMD", "LoomSIMD"]),
         .testTarget(name: "LoomUITests", dependencies: ["LoomCoreAnimation", "LoomCoreAnimationCA", "LoomCore", "LoomCompiler", "LoomUI", "LoomNavigation", "LoomTools", "LoomFuzz"]),
     ]
 )
@@ -120,6 +120,13 @@ if portableOnly {
     package.targets.append(.testTarget(name: "LoomTests", dependencies: ["LoomCoreAnimation", "LoomCore", "LoomCompiler", "LoomGeometry", "LoomGame", "LoomModelPayload", "LoomPortableSIMD", "LoomSIMD"]))
     package.products = package.products.filter { portableTargets.contains($0.name) }
     #if os(Linux)
+    package.targets.append(.target(name: "LoomUI", dependencies: ["LoomCore", "LoomGeometry", "LoomCoreAnimation"], path: "Sources/LoomUI", sources: ["KeyframeGeometry.swift", "KeyframeMirror.swift", "KeyframePlayer.swift", "FrameClock.swift", "FrameCommit.swift", "FramePacing.swift"]))
+    package.targets = package.targets.map { target in
+        if target.name == "LoomTests" {
+            target.dependencies.append("LoomUI")
+        }
+        return target
+    }
     package.targets.first { $0.name == "LoomAssetCore" }?.dependencies.append("LoomZlib")
     package.targets.first { $0.name == "LoomTiledImport" }?.dependencies.append("LoomZlib")
     package.targets.append(.systemLibrary(name: "LoomZlib"))
